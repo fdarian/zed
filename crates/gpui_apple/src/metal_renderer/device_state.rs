@@ -1,12 +1,17 @@
 use super::{
-    EffectPipelines, PATH_SAMPLE_COUNT, PathIntermediate, Pipelines,
-    build_path_rasterization_pipeline_state, make_path_intermediate,
+    DeferredPipelines, EffectPipelines, PATH_SAMPLE_COUNT, PathIntermediate, Pipelines,
+    make_path_intermediate,
 };
 use crate::metal_atlas::MetalAtlas;
 use core_video::metal_texture_cache::CVMetalTextureCache;
 use gpui::{DevicePixels, Size, point};
-use metal::{CommandQueue, MTLGPUFamily, MTLPixelFormat, MTLResourceOptions};
-use std::{cell::RefCell, ffi::c_void, mem, sync::Arc};
+use metal::{CommandQueue, MTLGPUFamily, MTLResourceOptions};
+use std::{
+    cell::{Cell, RefCell},
+    ffi::c_void,
+    mem,
+    sync::Arc,
+};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -25,16 +30,17 @@ pub(crate) struct DeviceState {
     pub(crate) is_apple_gpu: bool,
     pub(crate) is_unified_memory: bool,
     pub(crate) command_queue: CommandQueue,
-    pub(crate) paths_rasterization_pipeline_state: metal::RenderPipelineState,
-    /// Pipelines for drawing into the window.
-    pub(crate) root_pipelines: Pipelines,
-    /// Pipelines for drawing into an effect group's texture, which blend alpha as "over" so the
-    /// texture stays correctly premultiplied.
-    pub(crate) group_pipelines: Pipelines,
+    /// Pipelines for drawing into the window and into an effect group's texture, which blend
+    /// alpha the same way.
+    pub(crate) pipelines: Pipelines,
     pub(crate) effect_pipelines: EffectPipelines,
+    pub(crate) deferred_pipelines: Arc<DeferredPipelines>,
+    prewarm_started: Cell<bool>,
     pub(crate) unit_vertices: metal::Buffer,
     pub(crate) sprite_atlas: Arc<MetalAtlas>,
     pub(crate) core_video_texture_cache: CVMetalTextureCache,
+    /// Made by the first frame that draws a path ([`Self::ensure_path_intermediate`]) and kept,
+    /// resized with the window.
     path_intermediate: RefCell<Option<PathIntermediate>>,
 }
 
@@ -84,26 +90,9 @@ impl DeviceState {
             },
         );
 
-        let paths_rasterization_pipeline_state = build_path_rasterization_pipeline_state(
-            &device,
-            &library,
-            "paths_rasterization",
-            "path_rasterization_vertex",
-            "path_rasterization_fragment",
-            MTLPixelFormat::BGRA8Unorm,
-            PATH_SAMPLE_COUNT,
-        );
-        let root_pipelines = Pipelines::new(
-            &device,
-            &library,
-            metal::MTLBlendFactor::OneMinusSourceAlpha,
-        );
-        let group_pipelines = Pipelines::new(
-            &device,
-            &library,
-            metal::MTLBlendFactor::OneMinusSourceAlpha,
-        );
+        let pipelines = Pipelines::new(&device, &library);
         let effect_pipelines = EffectPipelines::new(&device, &library);
+        let deferred_pipelines = Arc::new(DeferredPipelines::new(device.clone(), library));
 
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
@@ -115,10 +104,10 @@ impl DeviceState {
             is_apple_gpu,
             is_unified_memory,
             command_queue,
-            paths_rasterization_pipeline_state,
-            root_pipelines,
-            group_pipelines,
+            pipelines,
             effect_pipelines,
+            deferred_pipelines,
+            prewarm_started: Cell::new(false),
             unit_vertices,
             sprite_atlas,
             core_video_texture_cache,
@@ -126,10 +115,36 @@ impl DeviceState {
         }
     }
 
+    /// Starts building the pipelines that are not built yet on a thread of their own, once: the
+    /// window has just presented its first frame.
+    pub(super) fn prewarm_after_first_present(&self) {
+        if self.prewarm_started.replace(true) {
+            return;
+        }
+        let pipelines = self.deferred_pipelines.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gpui-pipeline-prewarm".into())
+            .spawn(move || pipelines.prewarm());
+        if let Err(error) = spawned {
+            log::warn!("could not start the pipeline prewarm thread: {error}");
+        }
+    }
+
+    /// Makes the path intermediate `size` if there is one and it is not. A window that has drawn
+    /// no path has none (a viewport-sized texture and its multisample twin are memory it does not
+    /// need); the renderer makes it for a frame that draws one, with
+    /// [`Self::ensure_path_intermediate`].
+    pub(super) fn resize_path_intermediate(&self, size: Size<DevicePixels>) {
+        if self.path_intermediate.borrow().is_none() {
+            return;
+        }
+        self.ensure_path_intermediate(size);
+    }
+
     /// Makes the path intermediate `size`, unless it already is. Every layer of a window has the
     /// window's size, so the renderers asking for it ask for the same one; if they ever differ the
     /// last asker's size is the one drawn with, and each draw asks again for its own.
-    pub(super) fn resize_path_intermediate(&self, size: Size<DevicePixels>) {
+    pub(crate) fn ensure_path_intermediate(&self, size: Size<DevicePixels>) {
         let mut slot = self.path_intermediate.borrow_mut();
         // We are uncertain when this happens, but sometimes size can be 0 here. Most likely before
         // the layout pass on window creation. Zero-sized texture creation causes SIGABRT.

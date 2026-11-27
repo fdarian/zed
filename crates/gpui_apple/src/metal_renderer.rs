@@ -27,7 +27,7 @@ use parking_lot::Mutex;
 
 use std::{
     cell::{Cell, RefCell}, collections::HashMap, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr,
-    rc::Rc, slice, sync::Arc,
+    rc::Rc, slice, sync::{Arc, OnceLock},
 };
 
 // Exported to metal
@@ -377,8 +377,26 @@ impl MetalRenderer {
         self.drawn_frames
     }
 
+    /// Keeps the path intermediate the size of the window if there is one; it is made by
+    /// [`Self::prepare_path_intermediate`] for the first frame that draws a path.
     fn update_path_intermediate_textures(&mut self, size: Size<DevicePixels>) {
         self.shared.resize_path_intermediate(size);
+    }
+
+    /// Makes the path intermediate for a frame of `orders` that draws a path. It is made before
+    /// the frame is encoded, so that the batch of paths finds it.
+    fn prepare_path_intermediate(
+        &self,
+        scene: &Scene,
+        orders: OrderRange,
+        size: Size<DevicePixels>,
+    ) {
+        let draws_paths = scene
+            .batches_in(orders)
+            .any(|batch| matches!(batch, PrimitiveBatch::Paths(_)));
+        if draws_paths {
+            self.shared.ensure_path_intermediate(size);
+        }
     }
 
     pub fn update_transparency(&mut self, transparent: bool) {
@@ -530,6 +548,7 @@ impl MetalRenderer {
             command_buffer.present_drawable(drawable);
             command_buffer.commit();
         }
+        self.shared.prewarm_after_first_present();
         if let Some((encoders, drawable_time, encode_time, presenting)) = encoded {
             eprintln!(
                 "[gpuix-render] encoders={} drawable_ms={:.3} encode_ms={:.3} present_ms={:.3} pool_mb={:.1}",
@@ -929,6 +948,7 @@ impl MetalRenderer {
         let command_queue = self.shared.command_queue.clone();
         let command_buffer = command_queue.new_command_buffer();
         self.update_path_intermediate_textures(viewport_size);
+        self.prepare_path_intermediate(scene, OrderRange::ALL, viewport_size);
         let path_intermediate = self.shared.path_intermediate();
         let (width, height) = (viewport_size.width.0 as u64, viewport_size.height.0 as u64);
         let target = match self.partial.target.take() {
@@ -1040,6 +1060,7 @@ impl MetalRenderer {
         let alpha = if self.opaque { 1. } else { 0. };
         let clear_color = metal::MTLClearColor::new(0., 0., 0., alpha);
         self.update_path_intermediate_textures(viewport_size);
+        self.prepare_path_intermediate(scene, orders, viewport_size);
         let path_intermediate = self.shared.path_intermediate();
 
         // A backdrop filter reads what is already drawn, which a drawable that is only a render
@@ -1375,7 +1396,7 @@ impl MetalRenderer {
         }
 
         let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
-        command_encoder.set_render_pipeline_state(&self.shared.paths_rasterization_pipeline_state);
+        command_encoder.set_render_pipeline_state(self.shared.deferred_pipelines.paths_rasterization());
         command_encoder.set_vertex_buffer(
             PathRasterizationInputIndex::Vertices as u64,
             Some(&vertex_instance_bindings.buffer),
@@ -1412,7 +1433,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.set_render_pipeline_state(&self.pipelines().shadows);
+        command_encoder.set_render_pipeline_state(self.shared.deferred_pipelines.shadows());
         command_encoder.set_vertex_buffer(
             ShadowInputIndex::Vertices as u64,
             Some(&self.shared.unit_vertices),
@@ -1541,7 +1562,7 @@ impl MetalRenderer {
         };
         let intermediate_texture = &intermediate.texture;
 
-        command_encoder.set_render_pipeline_state(&self.pipelines().path_sprites);
+        command_encoder.set_render_pipeline_state(self.shared.deferred_pipelines.path_sprites());
         command_encoder.set_vertex_buffer(
             SpriteInputIndex::Vertices as u64,
             Some(&self.shared.unit_vertices),
@@ -1608,7 +1629,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.set_render_pipeline_state(&self.pipelines().underlines);
+        command_encoder.set_render_pipeline_state(self.shared.deferred_pipelines.underlines());
         command_encoder.set_vertex_buffer(
             UnderlineInputIndex::Vertices as u64,
             Some(&self.shared.unit_vertices),
@@ -1780,7 +1801,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.set_render_pipeline_state(&self.pipelines().surfaces);
+        command_encoder.set_render_pipeline_state(self.shared.deferred_pipelines.surfaces());
         command_encoder.set_vertex_buffer(
             SurfaceInputIndex::Vertices as u64,
             Some(&self.shared.unit_vertices),
@@ -1868,11 +1889,7 @@ impl MetalRenderer {
 /// and composited into the target with its opacity, masks and clip path.
 impl MetalRenderer {
     fn pipelines(&self) -> &Pipelines {
-        if self.group_depth.get() > 0 {
-            &self.shared.group_pipelines
-        } else {
-            &self.shared.root_pipelines
-        }
+        &self.shared.pipelines
     }
 
     fn acquire_texture(&mut self, width: u32, height: u32) -> metal::Texture {
@@ -1994,7 +2011,7 @@ impl MetalRenderer {
         self.run_pass(
             command_buffer,
             &output,
-            &self.shared.effect_pipelines.filter_color,
+            self.shared.deferred_pipelines.filter_color(),
             |encoder| {
                 encoder.set_fragment_bytes(
                     0,
@@ -2038,7 +2055,7 @@ impl MetalRenderer {
         self.run_pass(
             command_buffer,
             target,
-            &self.shared.effect_pipelines.blur,
+            self.shared.deferred_pipelines.blur(),
             |encoder| {
                 encoder.set_fragment_bytes(
                     0,
@@ -2180,7 +2197,7 @@ impl MetalRenderer {
                     self.run_pass(
                         command_buffer,
                         &output,
-                        &self.shared.effect_pipelines.drop_shadow,
+                        self.shared.deferred_pipelines.drop_shadow(),
                         |encoder| {
                             encoder.set_fragment_bytes(
                                 0,
@@ -2311,7 +2328,7 @@ impl MetalRenderer {
         self.run_pass(
             command_buffer,
             &output,
-            &self.shared.effect_pipelines.mask_combine,
+            self.shared.deferred_pipelines.mask_combine(),
             |encoder| {
                 encoder.set_fragment_bytes(
                     0,
@@ -2505,7 +2522,7 @@ impl MetalRenderer {
     ) {
         let encoder = new_command_encoder_for_texture(command_buffer, target, viewport_size, None);
         self.encode_composite(
-            &self.shared.effect_pipelines.composite_backdrop,
+            self.shared.deferred_pipelines.composite_backdrop(),
             encoder,
             viewport_size,
             params,
@@ -2641,7 +2658,7 @@ impl MetalRenderer {
             _ => None,
         };
         self.encode_composite(
-            &self.shared.effect_pipelines.composite,
+            self.shared.deferred_pipelines.composite(),
             encoder,
             viewport_size,
             &params,
@@ -2970,26 +2987,17 @@ fn make_path_intermediate(
     PathIntermediate { texture, msaa }
 }
 
-/// The pipelines for the primitive kinds, which differ between drawing into the window and into
-/// an effect group's texture only in how they blend alpha.
+/// The pipelines the first frame of a window needs: the quads, the glyphs and the images. One set
+/// serves the window and the effect groups, whose blending is the same.
 pub(crate) struct Pipelines {
-    path_sprites: metal::RenderPipelineState,
-    shadows: metal::RenderPipelineState,
     pub(crate) quads: metal::RenderPipelineState,
     plain_quads: metal::RenderPipelineState,
-    underlines: metal::RenderPipelineState,
     monochrome_sprites: metal::RenderPipelineState,
     polychrome_sprites: metal::RenderPipelineState,
-    surfaces: metal::RenderPipelineState,
 }
 
 impl Pipelines {
-    fn new(
-        device: &metal::DeviceRef,
-        library: &metal::LibraryRef,
-        destination_alpha: metal::MTLBlendFactor,
-    ) -> Self {
-        let format = MTLPixelFormat::BGRA8Unorm;
+    fn new(device: &metal::DeviceRef, library: &metal::LibraryRef) -> Self {
         let pipeline = |label, vertex, fragment| {
             build_pipeline_state(
                 device,
@@ -2997,24 +3005,13 @@ impl Pipelines {
                 label,
                 vertex,
                 fragment,
-                format,
-                destination_alpha,
+                MTLPixelFormat::BGRA8Unorm,
+                metal::MTLBlendFactor::OneMinusSourceAlpha,
             )
         };
         Self {
-            path_sprites: build_path_sprite_pipeline_state(
-                device,
-                library,
-                "path_sprites",
-                "path_sprite_vertex",
-                "path_sprite_fragment",
-                format,
-                destination_alpha,
-            ),
-            shadows: pipeline("shadows", "shadow_vertex", "shadow_fragment"),
             quads: pipeline("quads", "quad_vertex", "quad_fragment"),
             plain_quads: pipeline("plain_quads", "quad_vertex", "plain_quad_fragment"),
-            underlines: pipeline("underlines", "underline_vertex", "underline_fragment"),
             monochrome_sprites: pipeline(
                 "monochrome_sprites",
                 "monochrome_sprite_vertex",
@@ -3025,75 +3022,238 @@ impl Pipelines {
                 "polychrome_sprite_vertex",
                 "polychrome_sprite_fragment",
             ),
-            surfaces: pipeline("surfaces", "surface_vertex", "surface_fragment"),
         }
     }
 }
 
-/// The passes that put effect groups together.
+/// The pass that resamples an effect group's texture.
 pub(crate) struct EffectPipelines {
-    composite: metal::RenderPipelineState,
-    composite_backdrop: metal::RenderPipelineState,
-    filter_color: metal::RenderPipelineState,
-    blur: metal::RenderPipelineState,
     resample: metal::RenderPipelineState,
-    drop_shadow: metal::RenderPipelineState,
-    mask_combine: metal::RenderPipelineState,
 }
 
 impl EffectPipelines {
     fn new(device: &metal::DeviceRef, library: &metal::LibraryRef) -> Self {
-        let format = MTLPixelFormat::BGRA8Unorm;
-        let overwrite = |label, vertex, fragment| {
-            build_effect_pipeline_state(
+        Self {
+            resample: build_effect_pipeline_state(
                 device,
                 library,
+                "effect_resample",
+                "fullscreen_vertex",
+                "resample_fragment",
+                MTLPixelFormat::BGRA8Unorm,
+                Blend::Overwrite,
+            ),
+        }
+    }
+}
+
+/// The pipelines that a window draws with only when it has paths, shadows, underlines, surfaces
+/// or effect groups, built when first asked for: a pipeline state costs the driver memory, and
+/// the window's start the time to build it. [`DeferredPipelines::prewarm`] builds them on a
+/// thread of its own once the window has shown its first frame, so that the first use rarely
+/// waits. A frame that asks for one that is being built waits for it, and nothing is built twice
+/// (each slot is a `OnceLock`).
+pub(crate) struct DeferredPipelines {
+    device: metal::Device,
+    library: metal::Library,
+    paths_rasterization: OnceLock<metal::RenderPipelineState>,
+    path_sprites: OnceLock<metal::RenderPipelineState>,
+    shadows: OnceLock<metal::RenderPipelineState>,
+    underlines: OnceLock<metal::RenderPipelineState>,
+    surfaces: OnceLock<metal::RenderPipelineState>,
+    composite: OnceLock<metal::RenderPipelineState>,
+    composite_backdrop: OnceLock<metal::RenderPipelineState>,
+    filter_color: OnceLock<metal::RenderPipelineState>,
+    blur: OnceLock<metal::RenderPipelineState>,
+    drop_shadow: OnceLock<metal::RenderPipelineState>,
+    mask_combine: OnceLock<metal::RenderPipelineState>,
+}
+
+impl DeferredPipelines {
+    pub(crate) fn new(device: metal::Device, library: metal::Library) -> Self {
+        Self {
+            device,
+            library,
+            paths_rasterization: OnceLock::new(),
+            path_sprites: OnceLock::new(),
+            shadows: OnceLock::new(),
+            underlines: OnceLock::new(),
+            surfaces: OnceLock::new(),
+            composite: OnceLock::new(),
+            composite_backdrop: OnceLock::new(),
+            filter_color: OnceLock::new(),
+            blur: OnceLock::new(),
+            drop_shadow: OnceLock::new(),
+            mask_combine: OnceLock::new(),
+        }
+    }
+
+    /// Builds every pipeline that is not built yet, in the order a window is likely to need them.
+    pub(crate) fn prewarm(&self) {
+        self.shadows();
+        self.underlines();
+        self.path_sprites();
+        self.paths_rasterization();
+        self.surfaces();
+        self.composite();
+        self.mask_combine();
+        self.filter_color();
+        self.blur();
+        self.drop_shadow();
+        self.composite_backdrop();
+    }
+
+    pub(crate) fn paths_rasterization(&self) -> &metal::RenderPipelineState {
+        self.paths_rasterization.get_or_init(|| {
+            build_path_rasterization_pipeline_state(
+                &self.device,
+                &self.library,
+                "paths_rasterization",
+                "path_rasterization_vertex",
+                "path_rasterization_fragment",
+                MTLPixelFormat::BGRA8Unorm,
+                PATH_SAMPLE_COUNT,
+            )
+        })
+    }
+
+    pub(crate) fn path_sprites(&self) -> &metal::RenderPipelineState {
+        self.path_sprites.get_or_init(|| {
+            build_path_sprite_pipeline_state(
+                &self.device,
+                &self.library,
+                "path_sprites",
+                "path_sprite_vertex",
+                "path_sprite_fragment",
+                MTLPixelFormat::BGRA8Unorm,
+                metal::MTLBlendFactor::OneMinusSourceAlpha,
+            )
+        })
+    }
+
+    fn primitive<'a>(
+        &self,
+        slot: &'a OnceLock<metal::RenderPipelineState>,
+        label: &str,
+        vertex: &str,
+        fragment: &str,
+    ) -> &'a metal::RenderPipelineState {
+        slot.get_or_init(|| {
+            build_pipeline_state(
+                &self.device,
+                &self.library,
                 label,
                 vertex,
                 fragment,
-                format,
-                Blend::Overwrite,
+                MTLPixelFormat::BGRA8Unorm,
+                metal::MTLBlendFactor::OneMinusSourceAlpha,
             )
-        };
-        Self {
-            // A premultiplied source drawn over the target.
-            composite: build_effect_pipeline_state(
-                device,
-                library,
-                "effect_composite",
-                "composite_vertex",
-                "composite_fragment",
-                format,
-                Blend::PremultipliedOver,
-            ),
-            // A filtered backdrop takes the place of the target under it.
-            composite_backdrop: build_effect_pipeline_state(
-                device,
-                library,
-                "effect_composite_backdrop",
-                "composite_vertex",
-                "composite_backdrop_fragment",
-                format,
-                Blend::Replace,
-            ),
-            filter_color: overwrite(
-                "effect_filter_color",
-                "fullscreen_vertex",
-                "filter_color_fragment",
-            ),
-            blur: overwrite("effect_blur", "fullscreen_vertex", "blur_fragment"),
-            resample: overwrite("effect_resample", "fullscreen_vertex", "resample_fragment"),
-            drop_shadow: overwrite(
-                "effect_drop_shadow",
-                "fullscreen_vertex",
-                "drop_shadow_fragment",
-            ),
-            mask_combine: overwrite(
-                "effect_mask_combine",
-                "fullscreen_vertex",
-                "mask_combine_fragment",
-            ),
-        }
+        })
+    }
+
+    pub(crate) fn shadows(&self) -> &metal::RenderPipelineState {
+        self.primitive(&self.shadows, "shadows", "shadow_vertex", "shadow_fragment")
+    }
+
+    pub(crate) fn underlines(&self) -> &metal::RenderPipelineState {
+        self.primitive(
+            &self.underlines,
+            "underlines",
+            "underline_vertex",
+            "underline_fragment",
+        )
+    }
+
+    pub(crate) fn surfaces(&self) -> &metal::RenderPipelineState {
+        self.primitive(
+            &self.surfaces,
+            "surfaces",
+            "surface_vertex",
+            "surface_fragment",
+        )
+    }
+
+    fn effect<'a>(
+        &self,
+        slot: &'a OnceLock<metal::RenderPipelineState>,
+        label: &str,
+        vertex: &str,
+        fragment: &str,
+        blend: Blend,
+    ) -> &'a metal::RenderPipelineState {
+        slot.get_or_init(|| {
+            build_effect_pipeline_state(
+                &self.device,
+                &self.library,
+                label,
+                vertex,
+                fragment,
+                MTLPixelFormat::BGRA8Unorm,
+                blend,
+            )
+        })
+    }
+
+    /// A premultiplied source drawn over the target.
+    pub(crate) fn composite(&self) -> &metal::RenderPipelineState {
+        self.effect(
+            &self.composite,
+            "effect_composite",
+            "composite_vertex",
+            "composite_fragment",
+            Blend::PremultipliedOver,
+        )
+    }
+
+    /// A filtered backdrop takes the place of the target under it.
+    pub(crate) fn composite_backdrop(&self) -> &metal::RenderPipelineState {
+        self.effect(
+            &self.composite_backdrop,
+            "effect_composite_backdrop",
+            "composite_vertex",
+            "composite_backdrop_fragment",
+            Blend::Replace,
+        )
+    }
+
+    pub(crate) fn filter_color(&self) -> &metal::RenderPipelineState {
+        self.effect(
+            &self.filter_color,
+            "effect_filter_color",
+            "fullscreen_vertex",
+            "filter_color_fragment",
+            Blend::Overwrite,
+        )
+    }
+
+    pub(crate) fn blur(&self) -> &metal::RenderPipelineState {
+        self.effect(
+            &self.blur,
+            "effect_blur",
+            "fullscreen_vertex",
+            "blur_fragment",
+            Blend::Overwrite,
+        )
+    }
+
+    pub(crate) fn drop_shadow(&self) -> &metal::RenderPipelineState {
+        self.effect(
+            &self.drop_shadow,
+            "effect_drop_shadow",
+            "fullscreen_vertex",
+            "drop_shadow_fragment",
+            Blend::Overwrite,
+        )
+    }
+
+    pub(crate) fn mask_combine(&self) -> &metal::RenderPipelineState {
+        self.effect(
+            &self.mask_combine,
+            "effect_mask_combine",
+            "fullscreen_vertex",
+            "mask_combine_fragment",
+            Blend::Overwrite,
+        )
     }
 }
 
@@ -6619,6 +6779,97 @@ mod tests {
         assert_color(&image, 10, 26, [128, 0, 0]);
         assert_color(&image, 31, 19, [0, 0, 128]);
         assert!(is_cleared(&image, 28, 8));
+    }
+
+    fn red_triangle() -> gpui::Path<ScaledPixels> {
+        let mut path = gpui::Path::new(point(px(6.), px(30.)));
+        path.line_to(point(px(30.), px(30.)));
+        path.line_to(point(px(6.), px(6.)));
+        path.line_to(point(px(6.), px(30.)));
+        path.color = hex(0xff0000).into();
+        path.content_mask =
+            ContentMask::from_bounds(Bounds::new(point(px(0.), px(0.)), size(px(SIZE), px(SIZE))));
+        path.scale(1.)
+    }
+
+    #[test]
+    fn the_path_intermediate_is_made_by_the_first_frame_that_draws_a_path() {
+        use super::MetalRenderer;
+
+        let target_size = size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32));
+        let mut renderer = MetalRenderer::new_headless(Default::default());
+
+        let mut plain = Scene::default();
+        plain.insert_primitive(solid(4., 4., 10., 10., 0x0000ff));
+        plain.finish();
+        renderer
+            .render_scene_to_image(&plain, target_size)
+            .expect("a scene without a path renders");
+        assert!(renderer.shared.path_intermediate().is_none());
+
+        // A resize with none made leaves none.
+        renderer.update_path_intermediate_textures(size(DevicePixels(64), DevicePixels(64)));
+        assert!(renderer.shared.path_intermediate().is_none());
+
+        let mut with_path = Scene::default();
+        with_path.insert_primitive(red_triangle());
+        with_path.finish();
+        let image = renderer
+            .render_scene_to_image(&with_path, target_size)
+            .expect("a scene with a path renders");
+        assert_color(&image, 10, 26, [255, 0, 0]);
+        let intermediate = renderer
+            .shared
+            .path_intermediate()
+            .expect("the frame that drew a path made the intermediate");
+        assert_eq!(intermediate.texture.width(), SIZE as u64);
+
+        // Once made it is kept and follows the size.
+        renderer.update_path_intermediate_textures(size(DevicePixels(64), DevicePixels(64)));
+        let resized = renderer
+            .shared
+            .path_intermediate()
+            .expect("a resize keeps the intermediate");
+        assert_eq!(resized.texture.width(), 64);
+        renderer
+            .render_scene_to_image(&plain, target_size)
+            .expect("a scene without a path renders");
+        assert!(renderer.shared.path_intermediate().is_some());
+    }
+
+    #[test]
+    fn pipelines_built_on_first_use_draw_what_the_eager_ones_do() {
+        use super::MetalRenderer;
+
+        // Shadows, underlines, paths and an effect group, none of which a fresh renderer has built.
+        let mut scene = groups_scene();
+        scene.insert_primitive(red_triangle());
+        scene.start_group(
+            GroupEffect {
+                opacity: 0.5,
+                ..GroupEffect::default()
+            },
+            window_mask(),
+            None,
+        );
+        scene.insert_primitive(solid(26., 14., 10., 10., 0x0000ff));
+        scene.end_group();
+        scene.finish();
+
+        let mut renderer = MetalRenderer::new_headless(Default::default());
+        let target_size = size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32));
+        let first = renderer
+            .render_scene_to_image(&scene, target_size)
+            .expect("scene should render");
+        // A second renderer on the same device warmed by `prewarm` draws the same pixels.
+        let mut warmed = MetalRenderer::new_headless(Default::default());
+        warmed.shared.deferred_pipelines.prewarm();
+        let second = warmed
+            .render_scene_to_image(&scene, target_size)
+            .expect("scene should render");
+        assert_eq!(first.as_raw(), second.as_raw());
+        assert_color(&first, 10, 26, [255, 0, 0]);
+        assert_color(&first, 31, 19, [0, 0, 128]);
     }
 
     /// Run with `cargo test -p gpui_apple --release --features test-support -- --ignored --nocapture

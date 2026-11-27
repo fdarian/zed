@@ -52,12 +52,12 @@ mod tests {
         );
         assert!(Arc::ptr_eq(base.sprite_atlas(), overlay.sprite_atlas()));
         assert_eq!(
-            base.shared.root_pipelines.quads.as_ptr(),
-            overlay.shared.root_pipelines.quads.as_ptr()
+            base.shared.pipelines.quads.as_ptr(),
+            overlay.shared.pipelines.quads.as_ptr()
         );
         assert_eq!(
-            base.shared.paths_rasterization_pipeline_state.as_ptr(),
-            overlay.shared.paths_rasterization_pipeline_state.as_ptr()
+            base.shared.deferred_pipelines.paths_rasterization().as_ptr(),
+            overlay.shared.deferred_pipelines.paths_rasterization().as_ptr()
         );
         assert_ne!(base.layer_ptr(), overlay.layer_ptr());
     }
@@ -86,6 +86,9 @@ mod tests {
         let window = size(DevicePixels(64), DevicePixels(48));
 
         base.update_drawable_size(window);
+        assert!(base.shared.path_intermediate().is_none());
+        // What the first frame that draws a path does.
+        base.shared.ensure_path_intermediate(window);
         let texture = base.shared.path_intermediate().unwrap().texture;
         overlay.update_drawable_size(window);
         let again = overlay.shared.path_intermediate().unwrap().texture;
