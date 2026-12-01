@@ -1626,10 +1626,14 @@ impl Relocation {
     /// moves the subtree past where it is kept by as much as its scroll: the region reaches one
     /// more size of the mask, which is as much as such a frame can be taken to move it, past the
     /// mask on each side, in each axis.
+    ///
+    /// The size of the subtree counts as much as the overscan at most: a subtree taller than the
+    /// overscan is kept for as long as any of it is within the overscan, and a region that grew with
+    /// all of its height would be recorded, and checked, over a distance that no frame needs.
     pub(crate) fn new(ambient: ContentMask<Pixels>, overscan: Pixels, reach: Bounds<Pixels>, direct: bool) -> Self {
         let trip = size(
-            overscan + overscan + ambient.bounds.size.width * 2. + reach.size.width,
-            overscan + overscan + ambient.bounds.size.height * 2. + reach.size.height,
+            overscan + overscan + ambient.bounds.size.width * 2. + reach.size.width.min(overscan),
+            overscan + overscan + ambient.bounds.size.height * 2. + reach.size.height.min(overscan),
         );
         Self {
             info: RelocationInfo {
@@ -3757,5 +3761,28 @@ mod subtree_text_tests {
         let region = region("");
         let build = strict("Quad red\nQuad blue\n");
         assert!(difference(&region, &build).is_some());
+    }
+}
+
+#[cfg(test)]
+mod relocation_region_tests {
+    use super::Relocation;
+    use crate::{Bounds, ContentMask, Pixels, point, px, size};
+
+    fn region_of(reach_height: f32) -> Bounds<Pixels> {
+        let ambient = ContentMask::from_bounds(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(200.))));
+        let reach = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(reach_height)));
+        Relocation::new(ambient, px(50.), reach, false).info.region
+    }
+
+    #[test]
+    fn a_root_that_reaches_further_than_the_overscan_records_a_region_the_overscan_bounds() {
+        // The trip on each side is 2 overscans, 2 clips and the reach, which counts the overscan at most.
+        let trip = 2. * 50. + 2. * 200. + 50.;
+        let tall = region_of(5_000.);
+        assert_eq!(tall.size.height, px(200. + 2. * trip));
+        assert_eq!(tall.origin.y, px(-trip));
+        assert_eq!(region_of(30.).size.height, px(200. + 2. * (2. * 50. + 2. * 200. + 30.)), "a root within the overscan counts all of it");
+        assert_eq!(region_of(50.).size.height, region_of(5_000.).size.height);
     }
 }
