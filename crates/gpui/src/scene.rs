@@ -5263,6 +5263,7 @@ mod tests {
         for range in [&first, &second] {
             let operations = &scene.paint_operations[range.clone()];
             assert!(operations_are_balanced(operations));
+            assert!(!operations_are_balanced(&operations[..operations.len() - 1]), "a range that leaves a mark open is not one to leave out");
             assert!(operations.iter().all(PaintOperation::changes_no_pixel_or_order));
         }
 
