@@ -109,6 +109,9 @@ pub struct Scene {
     /// changes what it shows has to be accounted for by whoever tracks the damage of the picture
     /// (see [`crate::window::damage`]), and one that is not is seen by this having moved.
     revision: u64,
+    /// Set by [`Scene::set_bulk_runs`] to put recorded primitives in one at a time, so that a test
+    /// can compare the two paths.
+    bulk_runs_off: bool,
 }
 
 /// Where the primitive an operation painted is in the sorted typed vectors of the scene.
@@ -1317,6 +1320,91 @@ impl Scene {
         }
     }
 
+    /// Whether a replay may put a run of recorded primitives in with [`Scene::replay_run`]: only
+    /// where the scene places a primitive as a plain push to the typed vector of its kind, under
+    /// the order of the layer it is in, and keeps no record of where each primitive went.
+    fn can_replay_runs(&self) -> bool {
+        !self.bulk_runs_off
+            && !self.is_sub_scene
+            && self.rebuilt.is_none()
+            && self.slot_tracker.is_none()
+            && !self.hidden
+            && self.group_stack.is_empty()
+            && self.text_clips.is_empty()
+            && (self.effect_groups_enabled || self.flat_opacities.is_empty())
+            && !self.layer_stack.is_empty()
+    }
+
+    /// Turns on or off putting a run of recorded primitives into the scene in one pass, which
+    /// leaves the scene as putting them in one at a time does. On unless a test turns it off.
+    pub(crate) fn set_bulk_runs(&mut self, enabled: bool) {
+        self.bulk_runs_off = !enabled;
+    }
+
+    /// [`Scene::replay_primitive_moved`] of every primitive of `run`, which holds only kinds that
+    /// are plain data (see [`PaintOperation::is_bulk_primitive`]), for a scene that
+    /// [`Scene::can_replay_runs`]. The run is copied into the log at once, and each primitive is
+    /// moved and cut where it lies there and then pushed to its typed vector, with what
+    /// [`Scene::place`] and [`Scene::insert_primitive_local`] would do for it in such a scene: it
+    /// shows unless its content mask clips it away, and its order is that of the layer it is in.
+    fn replay_run(
+        &mut self,
+        run: &[PaintOperation],
+        delta: Point<ScaledPixels>,
+        clip: &ReplayClip,
+        clipped: bool,
+        memo: &mut ClipMemo,
+    ) {
+        debug_assert!(self.can_replay_runs());
+        let start = self.paint_operations.len();
+        self.paint_operations.extend_from_slice(run);
+        let order = *self.layer_stack.last().expect("a layer is open");
+        let mut shown = 0u64;
+        for operation in &mut self.paint_operations[start..] {
+            let PaintOperation::Primitive(primitive) = operation else {
+                unreachable!("a run holds primitives")
+            };
+            primitive.translate_replayed(delta);
+            if clipped {
+                memo.cut(primitive.content_mask_mut(), &clip.snapped);
+            }
+            if primitive.window_bounds().intersect(&primitive.content_mask().bounds).is_empty() {
+                continue;
+            }
+            shown += 1;
+            match primitive {
+                Primitive::Underline(underline) => {
+                    let mut copy = *underline;
+                    copy.order = order;
+                    self.underlines.push(copy);
+                }
+                Primitive::MonochromeSprite(sprite) => {
+                    let mut copy = *sprite;
+                    copy.order = order;
+                    self.monochrome_sprites.push(copy);
+                }
+                Primitive::SubpixelSprite(sprite) => {
+                    let mut copy = *sprite;
+                    copy.order = order;
+                    self.subpixel_sprites.push(copy);
+                }
+                Primitive::PolychromeSprite(sprite) => {
+                    let mut copy = *sprite;
+                    copy.order = order;
+                    self.polychrome_sprites.push(copy);
+                }
+                _ => unreachable!("a run holds the kinds that are plain data"),
+            }
+        }
+        match self.inserting {
+            PrimitiveCount::Painted => self.counts.painted_primitives += shown,
+            PrimitiveCount::Replayed => self.counts.replayed_primitives += shown,
+            PrimitiveCount::Uncounted => {}
+        }
+        self.counts.bulk_runs += 1;
+        self.counts.bulk_primitives += shown;
+    }
+
     fn replay_operations(&mut self, operations: &[PaintOperation], count: PrimitiveCount) {
         // The recorded operations already left out whatever was hidden when they were recorded.
         let hidden = mem::take(&mut self.hidden);
@@ -1766,6 +1854,21 @@ impl PaintOperation {
             Primitive::PolychromeSprite(sprite) if !glyph => PaintOperation::Image(sprite),
             primitive => PaintOperation::Primitive(primitive),
         }
+    }
+
+    /// Whether this is a primitive of a kind that is plain data and is put in a typed vector as it
+    /// is, which [`Scene::replay_run`] puts in by the run: the sprites a line of text is made of
+    /// and its underlines.
+    fn is_bulk_primitive(&self) -> bool {
+        matches!(
+            self,
+            PaintOperation::Primitive(
+                Primitive::Underline(_)
+                    | Primitive::MonochromeSprite(_)
+                    | Primitive::SubpixelSprite(_)
+                    | Primitive::PolychromeSprite(_)
+            )
+        )
     }
 
     /// Whether the content mask clips the primitive away, which draws nothing: what a painter
@@ -2542,6 +2645,19 @@ impl Primitive {
         }
     }
 
+    fn content_mask_mut(&mut self) -> &mut ContentMask<ScaledPixels> {
+        match self {
+            Primitive::Shadow(shadow) => &mut shadow.content_mask,
+            Primitive::Quad(quad) => &mut quad.content_mask,
+            Primitive::Path(path) => &mut path.content_mask,
+            Primitive::Underline(underline) => &mut underline.content_mask,
+            Primitive::MonochromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::SubpixelSprite(sprite) => &mut sprite.content_mask,
+            Primitive::PolychromeSprite(sprite) => &mut sprite.content_mask,
+            Primitive::Surface(surface) => &mut surface.content_mask,
+        }
+    }
+
     pub fn content_mask(&self) -> &ContentMask<ScaledPixels> {
         match self {
             Primitive::Shadow(shadow) => &shadow.content_mask,
@@ -2564,6 +2680,46 @@ impl Primitive {
 pub(crate) struct ReplayClip {
     pub(crate) snapped: Bounds<ScaledPixels>,
     pub(crate) plain: Bounds<ScaledPixels>,
+}
+
+/// The shortest run of recorded primitives that is put in at once: a shorter one does not pay for
+/// looking for it.
+const BULK_RUN_MIN: usize = 4;
+
+/// The last mask [`clip_mask`] cut and what it made of it, for a run of primitives that share a
+/// mask, as the glyphs of a line of text do. Masks are compared by their bits, so that a mask
+/// that only equals the last one (`0.0` and `-0.0`) is cut, and shows what it would have shown.
+#[derive(Default)]
+struct ClipMemo {
+    last: Option<([u32; 12], ContentMask<ScaledPixels>)>,
+}
+
+impl ClipMemo {
+    fn cut(&mut self, mask: &mut ContentMask<ScaledPixels>, clip: &Bounds<ScaledPixels>) {
+        let bits = mask_bits(mask);
+        match &self.last {
+            Some((before, after)) if *before == bits => *mask = *after,
+            _ => {
+                clip_mask(mask, clip);
+                self.last = Some((bits, *mask));
+            }
+        }
+    }
+}
+
+fn mask_bits(mask: &ContentMask<ScaledPixels>) -> [u32; 12] {
+    let corners = |corners: &Corners<ScaledPixels>| {
+        [corners.top_left.0.to_bits(), corners.top_right.0.to_bits(), corners.bottom_right.0.to_bits(), corners.bottom_left.0.to_bits()]
+    };
+    let [a, b, c, d] = corners(&mask.corner_radii);
+    let [e, f, g, h] = corners(&mask.corner_radii_y);
+    [
+        mask.bounds.origin.x.0.to_bits(),
+        mask.bounds.origin.y.0.to_bits(),
+        mask.bounds.size.width.0.to_bits(),
+        mask.bounds.size.height.0.to_bits(),
+        a, b, c, d, e, f, g, h,
+    ]
 }
 
 /// Recorded operations `delta` away from where they were recorded, clipped by `clip`: what
@@ -2592,7 +2748,19 @@ impl TranslatedOperations<'_> {
     /// replaying each does, except that a primitive is built where the scene takes it from and not
     /// passed through an operation, which is a copy of it for each step.
     fn replay_into(mut self, scene: &mut Scene) {
-        while let Some(operation) = self.operations.next() {
+        let mut memo = ClipMemo::default();
+        loop {
+            if scene.can_replay_runs() {
+                let rest = self.operations.as_slice();
+                let run = rest.iter().take_while(|operation| operation.is_bulk_primitive()).count();
+                if run >= BULK_RUN_MIN {
+                    let clipped = self.clipping.last().copied().unwrap_or(true);
+                    scene.replay_run(&rest[..run], self.delta, self.clip, clipped, &mut memo);
+                    self.operations = rest[run..].iter();
+                    continue;
+                }
+            }
+            let Some(operation) = self.operations.next() else { break };
             match operation {
                 PaintOperation::Primitive(primitive) => {
                     scene.replay_primitive_moved(primitive, |moved| self.translate_primitive(moved));
@@ -4062,7 +4230,7 @@ mod split_tests;
 mod tests {
     use super::*;
     use crate::{
-        AtlasTextureKind, GroupEffect, ResolvedFilter, TileId, TransformationMatrix, red, size,
+        AtlasTextureKind, FrameWorkCounters, GroupEffect, ResolvedFilter, TileId, TransformationMatrix, red, size,
     };
 
     /// `sort_items` is a stable sort by key, for items that own memory, and notes where each went.
@@ -5873,5 +6041,354 @@ mod tests {
         let painted = PaintOperation::Caret(Caret { painter_blinks: true, ..base });
         let painted_dark = PaintOperation::Caret(Caret { painter_blinks: true, lit: false, ..base });
         assert!(painted.differs_as_built(&painted_dark));
+    }
+
+    fn subpixel_glyph(x: f32, y: f32) -> SubpixelSprite {
+        let glyph = glyph(x, y);
+        SubpixelSprite {
+            order: 0,
+            pad: 0,
+            bounds: glyph.bounds,
+            content_mask: glyph.content_mask,
+            color: red(),
+            tile: glyph.tile,
+            transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    fn image(x: f32, y: f32) -> PolychromeSprite {
+        PolychromeSprite {
+            order: 0,
+            nearest_neighbor: false.into(),
+            grayscale: false.into(),
+            opacity: 1.,
+            bounds: bounds(x, y, 8., 8.),
+            content_mask: mask(),
+            corner_radii: Corners::default(),
+            corner_radii_y: Corners::default(),
+            tile: glyph(0., 0.).tile,
+            transformation: TransformationMatrix::unit(),
+            local_clip: ContentMask::unbounded(),
+            clip_transformation: TransformationMatrix::unit(),
+        }
+    }
+
+    fn underline(x: f32, y: f32) -> Underline {
+        Underline {
+            order: 0,
+            pad: 0,
+            bounds: bounds(x, y, 20., 2.),
+            content_mask: mask(),
+            color: red(),
+            thickness: ScaledPixels(1.),
+            style: 0,
+            mark_length: ScaledPixels(0.),
+            mark_period: ScaledPixels(0.),
+            transformation: TransformationMatrix::unit(),
+            local_clip: ContentMask::unbounded(),
+        }
+    }
+
+    /// A line of `count` glyphs, alternating between the kinds a run holds, under `region`, which
+    /// the clip of a replay cuts differently than it cuts the glyphs that stand outside it.
+    fn line(scene: &mut Scene, x: f32, y: f32, count: usize, region: ContentMask<ScaledPixels>) {
+        for index in 0..count {
+            let x = x + index as f32 * 9.;
+            match index % 5 {
+                0 | 1 => {
+                    let mut sprite = glyph(x, y);
+                    sprite.content_mask = region;
+                    scene.insert_primitive(sprite);
+                }
+                2 => {
+                    let mut sprite = subpixel_glyph(x, y);
+                    sprite.content_mask = region;
+                    scene.insert_primitive(sprite);
+                }
+                3 => {
+                    let mut sprite = image(x, y);
+                    sprite.content_mask = region;
+                    scene.insert_primitive(sprite);
+                }
+                _ => {
+                    let mut line = underline(x, y + 9.);
+                    line.content_mask = region;
+                    scene.insert_primitive(line);
+                }
+            }
+        }
+    }
+
+    fn rounded_region(width: f32, height: f32) -> ContentMask<ScaledPixels> {
+        ContentMask {
+            bounds: bounds(0., 0., width, height),
+            corner_radii: Corners::all(ScaledPixels(6.)),
+            corner_radii_y: Corners::default(),
+        }
+    }
+
+    /// Masks that are one rectangle and differ in what is rounded, so that a run that cuts them
+    /// by the memo of the last one cut tells them apart.
+    fn alternating_masks() -> [ContentMask<ScaledPixels>; 3] {
+        let region = rounded_region(120., 400.);
+        let sharper = ContentMask { corner_radii: Corners::all(ScaledPixels(3.)), ..region };
+        let elliptical = ContentMask { corner_radii_y: Corners::all(ScaledPixels(9.)), ..region };
+        [region, sharper, elliptical]
+    }
+
+    /// The recordings of the cases: layers of text, with what a replay clips away, cuts by a
+    /// rounded mask, moves through a matrix and splits by marks.
+    fn bulk_recordings() -> Vec<(&'static str, Vec<PaintOperation>)> {
+        let wide = ContentMask { bounds: bounds(0., 0., 3. * WINDOW, 3. * WINDOW), ..mask() };
+        let mut recordings = Vec::new();
+
+        let mut lines = scene();
+        lines.insert_quad(quad(0., 0., 300., 120.));
+        for row in 0..4 {
+            lines.push_layer(bounds(0., row as f32 * 40., 300., 30.));
+            line(&mut lines, 4., row as f32 * 40. + 4., 24, wide);
+            line(&mut lines, 4., row as f32 * 40. + 14., 9, mask());
+            line(&mut lines, 4., row as f32 * 40. + 24., 7, rounded_region(120., 400.));
+            for index in 0..9 {
+                line(&mut lines, 4. + index as f32, row as f32 * 40. + 5., 1, alternating_masks()[index % 3]);
+            }
+            lines.pop_layer();
+        }
+        recordings.push(("lines of text under layers", lines.into_operations()));
+
+        let mut broken = scene();
+        broken.push_layer(bounds(0., 0., 300., 300.));
+        line(&mut broken, 4., 4., 3, wide);
+        broken.insert_quad(quad(0., 0., 50., 50.));
+        line(&mut broken, 4., 24., 4, wide);
+        broken.insert_image(image(4., 40.));
+        line(&mut broken, 4., 44., 9, wide);
+        broken.insert_primitive(quad(5., 5., 10., 10.));
+        line(&mut broken, 4., 64., 6, wide);
+        broken.pop_layer();
+        recordings.push(("runs split by other operations and a short run", broken.into_operations()));
+
+        let mut transformed = scene();
+        transformed.push_layer(bounds(0., 0., 300., 300.));
+        for index in 0..8 {
+            let x = 10. + index as f32 * 12.;
+            let mut sprite = glyph(x, 20.);
+            sprite.content_mask = wide;
+            if index % 2 == 0 {
+                sprite.transformation = TransformationMatrix::affine([[0.9, 0.2], [-0.2, 0.9]], [3., 4.]);
+                sprite.clip_transformation = TransformationMatrix::affine([[1., 0.], [0., 1.]], [2., 0.]);
+            }
+            transformed.insert_primitive(sprite);
+        }
+        let mut line_through = underline(10., 50.);
+        line_through.transformation = TransformationMatrix::affine([[1., 0.3], [0., 1.]], [0., 0.]);
+        line_through.content_mask = wide;
+        transformed.insert_primitive(line_through);
+        let mut sprite = subpixel_glyph(90., 20.);
+        sprite.transformation = TransformationMatrix::affine([[0.5, 0.], [0., 0.5]], [10., 10.]);
+        sprite.content_mask = wide;
+        transformed.insert_primitive(sprite);
+        transformed.pop_layer();
+        recordings.push(("transformed sprites", transformed.into_operations()));
+
+        let mut nested = scene();
+        nested.push_layer(bounds(0., 0., 300., 300.));
+        line(&mut nested, 4., 4., 6, wide);
+        nested.push_layer(Bounds::default());
+        line(&mut nested, 4., 24., 6, wide);
+        nested.pop_layer();
+        nested.push_layer(bounds(20., 20., 100., 100.));
+        nested.push_layer(bounds(30., 30., 40., 40.));
+        nested.pop_layer();
+        line(&mut nested, 4., 44., 8, wide);
+        nested.push_layer(bounds(40., 40., 40., 40.));
+        line(&mut nested, 4., 64., 5, wide);
+        nested.pop_layer();
+        line(&mut nested, 4., 84., 5, wide);
+        nested.pop_layer();
+        nested.push_layer(bounds(0., 300., 10., 10.));
+        nested.pop_layer();
+        recordings.push(("nested and empty layers", nested.into_operations()));
+
+        let mut replaced = scene();
+        replaced.push_layer(bounds(0., 0., 300., 300.));
+        line(&mut replaced, 4., 4., 6, wide);
+        replaced.begin_replaced(false);
+        line(&mut replaced, 4., 24., 6, wide);
+        replaced.end_replaced();
+        line(&mut replaced, 4., 44., 6, wide);
+        replaced.begin_replaced(true);
+        line(&mut replaced, 4., 64., 6, wide);
+        replaced.begin_replaced(false);
+        line(&mut replaced, 4., 84., 6, wide);
+        replaced.end_replaced();
+        line(&mut replaced, 4., 104., 6, wide);
+        replaced.end_replaced();
+        replaced.pop_layer();
+        recordings.push(("runs around replaced masks", replaced.into_operations()));
+
+        let mut bare = scene();
+        line(&mut bare, 4., 4., 12, wide);
+        recordings.push(("a run outside any layer", bare.into_operations()));
+
+        recordings
+    }
+
+    /// The state of a scene that a comparison of two replays reads, which the bulk path must leave
+    /// as the one-at-a-time path does.
+    fn state_of(scene: &mut Scene) -> Vec<String> {
+        let mut state = vec![format!("{:?}", scene.paint_operations)];
+        let orders = |scene: &Scene| scene.order_log.iter().map(|entry| format!("{:?} {}", entry.bounds, entry.order)).collect::<Vec<_>>();
+        let counts = |scene: &Scene| FrameWorkCounters { bulk_runs: 0, bulk_primitives: 0, ..scene.counts };
+        for finished in [false, true] {
+            if finished {
+                scene.finish();
+            }
+            state.push(scene.describe_primitives());
+            state.push(orders(scene).join("\n"));
+            state.push(format!("{:?} {:?} {:?}", counts(scene), scene.layer_stack, scene.open_layers));
+        }
+        state
+    }
+
+    /// Replays `recording` into two scenes made the same way, one with the bulk path and one
+    /// without, and asserts they are the same. Returns how many runs the bulk path put in.
+    fn replay_both_ways(
+        name: &str,
+        recording: &[PaintOperation],
+        delta: Point<ScaledPixels>,
+        clip: &ReplayClip,
+        effect_groups: bool,
+        around: &dyn Fn(&mut Scene, &mut dyn FnMut(&mut Scene)),
+    ) -> u64 {
+        let mut runs = 0;
+        let mut states = Vec::new();
+        for bulk in [true, false] {
+            let mut target = scene();
+            target.set_effect_groups_enabled(effect_groups);
+            target.set_bulk_runs(bulk);
+            target.insert_quad(quad(0., 0., 10., 10.));
+            around(&mut target, &mut |target| {
+                target.replay_translated(recording, delta, clip, PrimitiveCount::Replayed);
+            });
+            if bulk {
+                runs = target.counts.bulk_runs;
+                assert!(
+                    target.counts.bulk_primitives <= target.counts.replayed_primitives,
+                    "{name}: a bulk primitive is a replayed one"
+                );
+            } else {
+                assert_eq!(target.counts.bulk_runs, 0, "{name}: the switch turns the bulk path off");
+            }
+            states.push(state_of(&mut target));
+            // The log the scene keeps is the one a rebuild from it makes the same scene of.
+            target.rebuild_from_operations();
+            states.push(state_of(&mut target));
+        }
+        let (bulk, plain) = states.split_at(2);
+        assert_eq!(bulk, plain, "{name}: bulk and one at a time");
+        runs
+    }
+
+    fn nowhere(scene: &mut Scene, replay: &mut dyn FnMut(&mut Scene)) {
+        replay(scene);
+    }
+
+    #[test]
+    fn a_bulk_replay_leaves_the_scene_as_a_replay_one_at_a_time_does() {
+        let clips = [
+            clip(0., 0., WINDOW, WINDOW),
+            clip(20., 10., 90., 60.),
+            clip(-1000., -1000., 10., 10.),
+            clip(0.5, 0.25, 60.5, 300.),
+        ];
+        let deltas = [(0., 0.), (5., -3.), (-40., 20.), (0.5, 1.25), (900., 900.)];
+        for (name, recording) in bulk_recordings() {
+            for clip in &clips {
+                for (x, y) in deltas {
+                    let delta = point(ScaledPixels(x), ScaledPixels(y));
+                    for effect_groups in [true, false] {
+                        replay_both_ways(name, &recording, delta, clip, effect_groups, &nowhere);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bulk_replay_is_taken_where_a_layer_is_open_and_nowhere_else() {
+        let recordings = bulk_recordings();
+        let by_name = |name: &str| &recordings.iter().find(|(known, _)| *known == name).expect("a recording").1;
+        let delta = point(ScaledPixels(5.), ScaledPixels(-3.));
+        let viewport = clip(0., 0., WINDOW, WINDOW);
+
+        let lines = by_name("lines of text under layers");
+        let runs = replay_both_ways("layers", lines, delta, &viewport, true, &nowhere);
+        assert_eq!(runs, 4, "the glyphs of a row are one run in its layer");
+
+        let bare = by_name("a run outside any layer");
+        assert_eq!(replay_both_ways("no layer", bare, delta, &viewport, true, &nowhere), 0, "no order to take");
+        let in_layer = |scene: &mut Scene, replay: &mut dyn FnMut(&mut Scene)| {
+            scene.push_layer(bounds(0., 0., 200., 200.));
+            replay(scene);
+            scene.pop_layer();
+        };
+        assert_eq!(replay_both_ways("in a layer", bare, delta, &viewport, true, &in_layer), 1);
+        let in_empty_layer = |scene: &mut Scene, replay: &mut dyn FnMut(&mut Scene)| {
+            scene.push_layer(Bounds::default());
+            replay(scene);
+            scene.pop_layer();
+        };
+        assert_eq!(replay_both_ways("in an empty layer", bare, delta, &viewport, true, &in_empty_layer), 0);
+
+        let in_group = |scene: &mut Scene, replay: &mut dyn FnMut(&mut Scene)| {
+            scene.start_group(fade(0.5), mask(), None);
+            replay(scene);
+            scene.end_group();
+        };
+        let in_text_clip = |scene: &mut Scene, replay: &mut dyn FnMut(&mut Scene)| {
+            scene.start_text_clip();
+            replay(scene);
+            scene.end_text_clip();
+        };
+        for (name, recording) in &recordings {
+            assert_eq!(replay_both_ways(name, recording, delta, &viewport, true, &in_group), 0, "{name}: in a group");
+            assert_eq!(replay_both_ways(name, recording, delta, &viewport, false, &in_group), 0, "{name}: in a flat group");
+            assert_eq!(
+                replay_both_ways(name, recording, delta, &viewport, true, &in_text_clip),
+                0,
+                "{name}: in a text clip"
+            );
+            // Without effect groups a text clip keeps nothing, so it does not stand in the way.
+            assert_eq!(
+                replay_both_ways(name, recording, delta, &viewport, false, &in_text_clip),
+                replay_both_ways(name, recording, delta, &viewport, false, &nowhere),
+                "{name}: in a text clip that keeps nothing"
+            );
+            let in_layer_in_group = |scene: &mut Scene, replay: &mut dyn FnMut(&mut Scene)| {
+                scene.push_layer(bounds(0., 0., 200., 200.));
+                in_group(scene, replay);
+                scene.pop_layer();
+            };
+            assert_eq!(
+                replay_both_ways(name, recording, delta, &viewport, false, &in_layer_in_group),
+                0,
+                "{name}: in a layer around a flat group"
+            );
+        }
+    }
+
+    #[test]
+    fn a_bulk_replay_cuts_what_replaced_masks_leave_alone_as_a_replay_one_at_a_time_does() {
+        let recordings = bulk_recordings();
+        let (_, replaced) = recordings.iter().find(|(name, _)| *name == "runs around replaced masks").expect("recording");
+        let delta = point(ScaledPixels(0.), ScaledPixels(0.));
+        let viewport = clip(0., 0., 60., 60.);
+        let mut target = scene();
+        target.replay_translated(replaced, delta, &viewport, PrimitiveCount::Replayed);
+        assert_eq!(target.counts.bulk_runs, 6, "the marks split the lines and each run is long enough");
+        let cut = |sprite: &MonochromeSprite| sprite.content_mask.bounds.size.width.0 <= 60.;
+        assert!(target.monochrome_sprites.iter().any(|sprite| !cut(sprite)), "a derived mask is cut by the clip, an absolute one is not");
+        replay_both_ways("replaced masks", replaced, delta, &viewport, true, &nowhere);
     }
 }

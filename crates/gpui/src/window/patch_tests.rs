@@ -533,6 +533,8 @@ fn spent(after: FrameWorkCounters, before: FrameWorkCounters) -> FrameWorkCounte
         painted_primitives: after.painted_primitives - before.painted_primitives,
         replayed_primitives: after.replayed_primitives - before.replayed_primitives,
         bounds_inserts: after.bounds_inserts - before.bounds_inserts,
+        bulk_runs: after.bulk_runs - before.bulk_runs,
+        bulk_primitives: after.bulk_primitives - before.bulk_primitives,
         rasterized_glyphs: after.rasterized_glyphs - before.rasterized_glyphs,
     }
 }
