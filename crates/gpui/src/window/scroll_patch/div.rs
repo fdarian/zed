@@ -244,12 +244,13 @@ impl Window {
                 frame.runs.truncate(open.start);
                 if let Some(open) = frame.open.last_mut() {
                     open.clipped = false;
+                    open.anchored = false;
                 }
             }
             _ => {
                 frame.mark_nested();
                 let start = frame.runs.len();
-                frame.open.push(OpenList { id, start, div: true, nested: false, clipped: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
+                frame.open.push(OpenList { id, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
             }
         }
         Some(mark)
@@ -279,6 +280,8 @@ impl Window {
         let frame = &mut self.next_frame.scroll;
         let blocked = if open.nested || open.clipped {
             Some(ScrollPatchCause::Nested)
+        } else if open.anchored {
+            Some(ScrollPatchCause::Unrooted)
         } else if div.reorders || stickies != mark.stickies || escapes != mark.escapes {
             Some(ScrollPatchCause::Layered)
         } else {
@@ -320,6 +323,20 @@ impl Window {
         }
         if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
             open.clipped = true;
+        }
+    }
+
+    /// An anchored element that is not deferred prepaints its children. It places them against the window (flipped and
+    /// snapped to it), not against what the scroller moves, so a translate that moves what is in it by the shift puts it
+    /// where a frame built whole does not: a scroller that holds one outside every root holds the translate. A deferred
+    /// one is prepainted after the scrollers close, and what a root records is replayed where the root is put.
+    #[inline]
+    pub(crate) fn scroll_patch_note_anchored(&mut self) {
+        if self.next_frame.scroll.open.is_empty() || self.is_recording_any_relocation() || self.is_culling() {
+            return;
+        }
+        if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
+            open.anchored = true;
         }
     }
 

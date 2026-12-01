@@ -206,6 +206,7 @@ impl Element for Anchored {
         if request_layout.child_layout_ids.is_empty() {
             return;
         }
+        window.scroll_patch_note_anchored();
 
         let children_bounds = request_layout
             .child_layout_ids

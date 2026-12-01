@@ -55,6 +55,10 @@ enum Layer {
     ZIndex,
     /// A box that paints inside a box that clips it, which is not under the clip of the scroller.
     Clipped,
+    /// A box inside an anchored element that is not deferred, which the window places and snaps.
+    Anchored,
+    /// The same, deferred.
+    AnchoredDeferred,
 }
 
 #[derive(Clone)]
@@ -226,6 +230,10 @@ impl Render for Page {
                 scroller.child(sticky)
             }
             Layer::ZIndex => scroller.child(div().id("raised").relative().z_index(1).w(px(10.)).h(px(10.)).bg(crate::red())),
+            Layer::Anchored => scroller.child(crate::anchored().snap_to_window().child(div().id("floating").w(px(40.)).h(px(10.)).bg(crate::red()))),
+            Layer::AnchoredDeferred => {
+                scroller.child(crate::deferred(crate::anchored().snap_to_window().child(div().id("floating").w(px(40.)).h(px(10.)).bg(crate::red()))))
+            }
             Layer::Clipped => scroller.child(div().id("clipper").overflow_hidden().w(px(20.)).h(px(20.)).child(div().w(px(10.)).h(px(10.)).bg(crate::red()))),
         };
         let scroller = match &self.header {
@@ -774,6 +782,29 @@ fn a_clip_around_the_roots_that_is_not_a_root_holds_the_translate(cx: &mut TestA
         assert_eq!(counters.held_cause(ScrollPatchCause::Nested), wheels.len() as u64, "{what}: {counters:?}");
         assert_the_same(&translated, &built, &counters, what);
     }
+}
+
+#[gpui::test]
+fn what_an_anchored_element_paints_that_is_not_deferred_is_unrooted(cx: &mut TestAppContext) {
+    // The window places an anchored element, flipped and snapped against its edges, which the scroll does not move as the
+    // rest: a frame built whole puts it elsewhere than the shift does.
+    let mut page = Page::standard();
+    page.layer = Layer::Anchored;
+    let fixture = Fixture::open(cx, page);
+    fixture.scroll(cx, 10., 12., 5.);
+    only(&fixture.counters(cx), ScrollPatchReason::NotRelocatable, &[ScrollPatchCause::Unrooted]);
+
+    // A deferred one is drawn after the scrollers, outside them.
+    let wheels = [5., 5., 7., -3., -4., 6.];
+    let page = || {
+        let mut page = Page::standard();
+        page.layer = Layer::AnchoredDeferred;
+        page
+    };
+    let (translated, counters) = after_wheels(cx, page(), true, &wheels);
+    let (built, _) = after_wheels(cx, page(), false, &wheels);
+    assert_eq!(counters.held_cause(ScrollPatchCause::Unrooted), 0, "{counters:?}");
+    assert_the_same(&translated, &built, &counters, "a deferred anchored element");
 }
 
 #[gpui::test]
