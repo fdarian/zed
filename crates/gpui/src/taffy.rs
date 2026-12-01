@@ -42,6 +42,9 @@ pub struct MeasuredLeaf {
     /// The distance from the top of the content to the baseline of its first line, for a leaf
     /// with text. Block, flex, grid and table containers align by it.
     pub first_baseline: Option<Pixels>,
+    /// What the leaf paints beyond its box in a layout of its own that this engine does not
+    /// see into: only a [`MeasureRun::Place`] answer is kept.
+    pub painted_overflow: LeafOverflow,
 }
 
 impl From<Size<Pixels>> for MeasuredLeaf {
@@ -49,6 +52,53 @@ impl From<Size<Pixels>> for MeasuredLeaf {
         MeasuredLeaf {
             size,
             first_baseline: None,
+            painted_overflow: LeafOverflow::default(),
+        }
+    }
+}
+
+/// How far the boxes inside a measured leaf reach beyond the leaf's own box, for a leaf that
+/// lays boxes out itself: the atomic inlines of a text are laid out in an engine of their own,
+/// and one can have a descendant that overflows it. [`TaffyLayoutEngine::painted_extent`] of the
+/// leaf includes it, as it does for the boxes of a node's children.
+#[derive(Copy, Clone, Default, PartialEq, Debug)]
+pub struct LeafOverflow {
+    /// How far past the top edge of the leaf's box something is, never negative.
+    pub top: Pixels,
+    /// How far past the right edge.
+    pub right: Pixels,
+    /// How far past the bottom edge.
+    pub bottom: Pixels,
+    /// How far past the left edge.
+    pub left: Pixels,
+    /// A box inside is placed where the engine it is laid out in cannot say (see
+    /// [`TaffyLayoutEngine::painted_extent`]), so it can be anywhere.
+    pub unbounded: bool,
+}
+
+impl LeafOverflow {
+    /// The overflow of `extent`, the painted extent of a box laid out as `own`, beyond it.
+    pub(crate) fn of_extent(own: Bounds<Pixels>, extent: Option<Bounds<Pixels>>) -> Self {
+        let Some(extent) = extent else {
+            return Self { unbounded: true, ..Self::default() };
+        };
+        Self {
+            top: (own.top() - extent.top()).max(Pixels::ZERO),
+            right: (extent.right() - own.right()).max(Pixels::ZERO),
+            bottom: (extent.bottom() - own.bottom()).max(Pixels::ZERO),
+            left: (own.left() - extent.left()).max(Pixels::ZERO),
+            unbounded: false,
+        }
+    }
+
+    /// The greater of each edge of `self` and `other`.
+    pub(crate) fn max(self, other: Self) -> Self {
+        Self {
+            top: self.top.max(other.top),
+            right: self.right.max(other.right),
+            bottom: self.bottom.max(other.bottom),
+            left: self.left.max(other.left),
+            unbounded: self.unbounded || other.unbounded,
         }
     }
 }
@@ -89,6 +139,8 @@ type NodeMeasureFn = StackSafe<Box<MeasureFn>>;
 
 struct NodeContext {
     measure: NodeMeasureFn,
+    /// What the last placement of the leaf reported as `MeasuredLeaf::painted_overflow`.
+    painted_overflow: LeafOverflow,
     /// Set for the nodes of keyed measured requests.
     keyed: Option<Box<KeyedMeasure>>,
 }
@@ -1511,6 +1563,7 @@ impl TaffyLayoutEngine {
         let taffy_style = style.to_taffy(rem_size, scale_factor, &mut self.calcs);
         let context = NodeContext {
             measure: Self::box_measure(measure),
+            painted_overflow: LeafOverflow::default(),
             keyed: None,
         };
         self.new_measured_node(None, &style, taffy_style, rem_size, scale_factor, context)
@@ -1555,6 +1608,7 @@ impl TaffyLayoutEngine {
         let Some(id) = self.keys.get(&key).copied() else {
             let context = NodeContext {
                 measure,
+                painted_overflow: LeafOverflow::default(),
                 keyed: Some(Box::new(KeyedMeasure::new(fingerprint, state))),
             };
             let id = self.new_measured_node(Some(key), &style, taffy_style, rem_size, scale_factor, context);
@@ -1586,6 +1640,7 @@ impl TaffyLayoutEngine {
             None => {
                 let context = NodeContext {
                     measure,
+                    painted_overflow: LeafOverflow::default(),
                     keyed: Some(Box::new(KeyedMeasure::new(fingerprint, state))),
                 };
                 // Setting a context marks the node and the ones above it dirty.
@@ -2056,6 +2111,7 @@ impl TaffyLayoutEngine {
         let measures = &mut self.counters.measures;
         let meta = &self.meta;
         let unmeasured_leaves = &mut self.unmeasured_leaves;
+        let extent_epoch = &mut self.extent_epoch;
         self.taffy
             .compute_layout_with_leaf_measure_in(
                 id.into(),
@@ -2089,7 +2145,10 @@ impl TaffyLayoutEngine {
                             });
                         }
                     }
-                    measure_leaf(node_context, call, run_mode.into(), scale_factor, window, cx)
+                    let (leaf, overflow_changed) =
+                        measure_leaf(node_context, call, run_mode.into(), scale_factor, window, cx);
+                    *extent_epoch += u64::from(overflow_changed);
+                    leaf
                 },
             )
             .expect(EXPECT_MESSAGE);
@@ -2132,7 +2191,9 @@ impl TaffyLayoutEngine {
             if keyed.last_call != Some(placement.call) {
                 keyed.last_call = Some(placement.call);
                 self.counters.measures += 1;
-                measure_leaf(context, placement.call, MeasureRun::Place, scale_factor, window, cx);
+                let (_, overflow_changed) =
+                    measure_leaf(context, placement.call, MeasureRun::Place, scale_factor, window, cx);
+                self.extent_epoch += u64::from(overflow_changed);
             }
         }
         self.probed = probed;
@@ -2726,6 +2787,23 @@ impl TaffyLayoutEngine {
                 }
             }
         }
+        // The boxes a leaf lays out in an engine of its own are children this one has no node for.
+        if let Some(context) = self.taffy.get_node_context(id.0) {
+            let overflow = context.painted_overflow;
+            extent.unbounded |= overflow.unbounded;
+            if visible_x {
+                let left = extent.bounds.left() - overflow.left;
+                let right = extent.bounds.right() + overflow.right;
+                extent.bounds.origin.x = left;
+                extent.bounds.size.width = right - left;
+            }
+            if visible_y {
+                let top = extent.bounds.top() - overflow.top;
+                let bottom = extent.bounds.bottom() + overflow.bottom;
+                extent.bounds.origin.y = top;
+                extent.bounds.size.height = bottom - top;
+            }
+        }
         // A positioned node is the containing block of the absolute boxes below it.
         if extent.open_absolute && !self.meta(id).is_static {
             extent.open_absolute = false;
@@ -2964,7 +3042,9 @@ pub(crate) fn hash_measure_key(key: impl std::hash::Hash) -> u64 {
     std::hash::Hasher::finish(&hasher)
 }
 
-/// Asks the measure function of a leaf what taffy asked, with the sizes in logical pixels.
+/// Asks the measure function of a leaf what taffy asked, with the sizes in logical pixels. Also
+/// says whether the placement gave the leaf another `painted_overflow`, which the extents of it and
+/// of what holds it were not worked out from.
 fn measure_leaf(
     node_context: &mut NodeContext,
     call: MeasureCall,
@@ -2972,7 +3052,7 @@ fn measure_leaf(
     scale_factor: f32,
     window: &mut Window,
     cx: &mut App,
-) -> taffy::MeasuredLeaf {
+) -> (taffy::MeasuredLeaf, bool) {
     let known_dimensions = Size {
         width: call.known.width.map(|e| Pixels(e / scale_factor)),
         height: call.known.height.map(|e| Pixels(e / scale_factor)),
@@ -2990,12 +3070,17 @@ fn measure_leaf(
     );
 
     let measured = (node_context.measure)(known_dimensions, available_space, run, window, cx);
-    taffy::MeasuredLeaf {
+    // A probe asks about a width the leaf may not be placed at.
+    let overflow_changed = run == MeasureRun::Place
+        && std::mem::replace(&mut node_context.painted_overflow, measured.painted_overflow)
+            != measured.painted_overflow;
+    let leaf = taffy::MeasuredLeaf {
         size: measured_size_in_device_pixels(measured.size, scale_factor).into(),
         first_baseline: measured
             .first_baseline
             .map(|baseline| baseline.0.max(0.0) * scale_factor),
-    }
+    };
+    (leaf, overflow_changed)
 }
 
 fn measured_size_in_device_pixels(size: Size<Pixels>, scale_factor: f32) -> Size<f32> {
@@ -3977,6 +4062,7 @@ mod tests {
                         crate::MeasuredLeaf {
                             size: measure_words(text, wrap),
                             first_baseline: baseline.map(px),
+                            painted_overflow: Default::default(),
                         }
                     });
                 (layout_id, ())

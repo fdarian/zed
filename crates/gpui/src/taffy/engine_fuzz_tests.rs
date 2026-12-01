@@ -90,6 +90,7 @@ impl Text {
                 height: known.height.unwrap_or(Pixels(lines * self.line_height)),
             },
             first_baseline: self.has_baseline.then(|| Pixels(self.line_height * 0.8)),
+            painted_overflow: Default::default(),
         }
     }
 }

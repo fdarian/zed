@@ -1,7 +1,7 @@
 use crate::{
     ActiveTooltip, AnyView, App, AtomicCarry, AtomicInline, AtomicInlines, AtomicMeasure, Bounds,
     DispatchPhase, Element, ElementId, EndTruncation, GlobalElementId, GlyphInset,
-    HighlightStyle, Hitbox, HitboxBehavior, InlineBox, InspectorElementId, IntoElement, LayoutId, MeasureRun, MeasuredLeaf,
+    HighlightStyle, Hitbox, HitboxBehavior, InlineBox, InspectorElementId, IntoElement, LayoutId, LeafOverflow, MeasureRun, MeasuredLeaf,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     SharedString, Size, TextBoxMetrics, TextBoxTrim, TextInset, TextLayoutOptions, TextOverflow, TextRun,
     TextStyle, TooltipId, TruncateFrom,
@@ -980,9 +980,15 @@ impl TextLayout {
                     (None, crate::AvailableSpace::MinContent) => AtomicMeasure::MinContent,
                     (None, _) => AtomicMeasure::MaxContent,
                 });
+                let mut painted_overflow = LeafOverflow::default();
                 let inline: Vec<InlineBox> = match (&atomics, atomic_measure) {
                     (Some(atomics), Some(measure)) => {
-                        let atomic_boxes = atomics.borrow_mut().measure(measure, window, cx);
+                        let mut atomics = atomics.borrow_mut();
+                        let atomic_boxes = atomics.measure(measure, window, cx);
+                        // The boxes are laid out as the text places them only in a placing run.
+                        if run == MeasureRun::Place {
+                            painted_overflow = atomics.painted_overflow(window);
+                        }
                         inline_boxes.iter().cloned().chain(atomic_boxes).collect()
                     }
                     _ => inline_boxes.to_vec(),
@@ -1009,7 +1015,10 @@ impl TextLayout {
                             paint_hash,
                         });
                     }
-                    MeasuredLeaf::from(Size::default())
+                    MeasuredLeaf {
+                        painted_overflow,
+                        ..MeasuredLeaf::from(Size::default())
+                    }
                 };
                 let wrap_width = if text_wraps {
                     match (known_dimensions.width, available_space.width) {
@@ -1071,6 +1080,7 @@ impl TextLayout {
                     return MeasuredLeaf {
                         size,
                         first_baseline: text_layout.first_baseline(),
+                        painted_overflow,
                     };
                 }
 
@@ -1238,6 +1248,7 @@ impl TextLayout {
                 MeasuredLeaf {
                     size,
                     first_baseline,
+                    painted_overflow,
                 }
             }
         };
