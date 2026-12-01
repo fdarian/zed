@@ -753,16 +753,18 @@ impl Element for StyledText {
 
     fn paint_culled(
         &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.atomics.is_some() {
-            self.paint(id, inspector_id, bounds, request_layout, prepaint, window, cx);
+        // The glyphs are outside the mask and are not painted. Each atomic inline is an element of
+        // its own, in the culled subtree too, and paints what a culled element still owes.
+        if let Some(atomics) = &self.atomics {
+            atomics.borrow_mut().paint(window, cx);
         }
     }
 }
