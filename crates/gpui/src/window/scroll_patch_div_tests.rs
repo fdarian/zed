@@ -1003,6 +1003,27 @@ fn a_root_left_unwritten_comes_in_as_the_frame_built_whole(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn roots_the_scene_does_not_replay_come_back_into_view_as_the_frame_built_whole_after_many_translates(cx: &mut TestAppContext) {
+    // Down until the roots at the top are far above the clip, back until the roots at the bottom are far below it, and down
+    // again: a root is clipped away through many translates, with its operations left out of what the scene replays, and
+    // then is put in view.
+    let wheels: Vec<f32> = [4.; 20].into_iter().chain([-4.; 24]).chain([4.; 8]).collect();
+    for (what, vary) in [("a box that holds the roots", (|_: &mut Page| {}) as fn(&mut Page)), ("roots that are stacking contexts", |page| page.row_context = true)] {
+        let page = || {
+            let mut page = Page::standard();
+            vary(&mut page);
+            page
+        };
+        let (translated, counters) = after_wheels(cx, page(), true, &wheels);
+        let (built, _) = after_wheels(cx, page(), false, &wheels);
+        assert!(counters.patched >= 30, "{what}: {counters:?}");
+        assert_eq!(counters.mispredicted, 0, "{what}: {counters:?}");
+        assert!(counters.roots_unpainted > 0 && counters.operations_unplayed >= counters.roots_unpainted, "{what}: no root was left out of the scene: {counters:?}");
+        assert_the_same(&translated, &built, &counters, what);
+    }
+}
+
+#[gpui::test]
 fn a_root_that_holds_an_escaped_box_is_written_while_it_stays_clipped_away(cx: &mut TestAppContext) {
     // Where the box widens the groups to is a place in the frame even when it is clipped away (an empty rectangle
     // at a point still widens a group to the point), so the root is put where it is as before and is not left.

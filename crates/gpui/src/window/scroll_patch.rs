@@ -380,6 +380,10 @@ pub struct ScrollPatchCounters {
     pub rows_rebuilt: u64,
     /// The rows those frames took out of the frame because they left.
     pub rows_removed: u64,
+    /// The roots those frames found clipped away where they were and where they went, and the operations of theirs that
+    /// the scene did not replay in the frame (they stay in the log).
+    pub roots_unpainted: u64,
+    pub operations_unplayed: u64,
     /// The presentations whose damage carried a shift (see [`crate::FrameDamage`]), not the copies made: a platform
     /// may draw such a frame whole (a window that is not opaque, a composed window, a target that is not valid, a
     /// shift that does not fit the target).
@@ -476,6 +480,10 @@ pub(super) struct ScrollRun {
     /// Where the recording paints, worked out the first time a scroll moves the root and kept for as long as the
     /// recording is the same one.
     recorded_reach: RefCell<Option<(Rc<[PaintOperation]>, RecordedReach)>>,
+    /// The translate that last moved the root found it clipped away where it was and where it went, so the frame
+    /// holds operations of it that draw nothing and order nothing (see `write_scroll_moves`). Only that translate
+    /// says so: it is cleared at the start of the next, whichever roots it moves.
+    unpainted: bool,
 }
 
 impl ScrollRun {
@@ -1415,6 +1423,7 @@ impl Window {
             replayed,
             hook,
             recorded_reach: RefCell::new(None),
+            unpainted: false,
         });
     }
 
@@ -2721,6 +2730,9 @@ impl Window {
     ) {
         let scale_factor = self.scale_factor;
         let mut roots = Vec::with_capacity(moves.len());
+        for run in &mut self.rendered_frame.scroll.runs {
+            run.unpainted = false;
+        }
         self.damage.begin(&self.rendered_frame.scene);
         // What the rows paint before and after, which is the damage unless the translate is a shift of the list's
         // pixels: then it is told to the ledger as that, with the rest of the scene that is not a copy.
@@ -2742,6 +2754,11 @@ impl Window {
                     frame.scene.paint_operations[run.ops.clone()].iter().all(PaintOperation::changes_no_pixel_or_order),
                     "the frame holds operations of a root that is clipped away that change the picture"
                 );
+                debug_assert!(
+                    crate::scene::operations_are_balanced(&frame.scene.paint_operations[run.ops.clone()]),
+                    "a root's operations open what they close"
+                );
+                run.unpainted = true;
             } else {
                 moved_extents.extend(frame.scene.paint_operations[run.ops.clone()].iter().map(PaintOperation::extent));
                 TranslatedOperations::new(&movement.source.operations, after, &movement.clip)
@@ -2847,7 +2864,14 @@ impl Window {
             self.platform_window.a11y_tree_update(update);
         }
         let frame = &mut self.rendered_frame;
-        frame.scene.rebuild_moved();
+        // After the splices, which move the operations of the roots that stay. The roots that were put in by them are
+        // built, and none is flagged.
+        let mut unpainted: Vec<Range<usize>> =
+            frame.scroll.runs.iter().filter(|run| run.unpainted && !run.ops.is_empty()).map(|run| run.ops.clone()).collect();
+        unpainted.sort_unstable_by_key(|range| range.start);
+        frame.scene.rebuild_moved(&unpainted);
+        self.scroll_patch.counters.roots_unpainted += unpainted.len() as u64;
+        self.scroll_patch.counters.operations_unplayed += unpainted.iter().map(Range::len).sum::<usize>() as u64;
         self.damage.end(&frame.scene);
         frame.hitboxes_changed();
         if let Some(list) = frame.scroll.lists.iter_mut().find(|list| list.id == prediction.list) {

@@ -1273,9 +1273,9 @@ impl Scene {
         let log = mem::take(&mut self.order_log);
         let groups = mem::take(&mut self.group_logs);
         let group_base = self.group_base;
-        self.rebuild(&operations, Some((log, groups)), group_base, true);
+        self.rebuild(&operations, Some((log, groups)), group_base, true, &[]);
         if self.order_reuse_failed {
-            self.rebuild(&operations, None, group_base, true);
+            self.rebuild(&operations, None, group_base, true, &[]);
         }
         self.paint_operations = operations;
     }
@@ -1288,6 +1288,7 @@ impl Scene {
         reuse: Option<(Vec<OrderEntry>, std::collections::HashMap<u64, Vec<OrderEntry>>)>,
         group_base: u64,
         track: bool,
+        unpainted: &[Range<usize>],
     ) {
         self.clear();
         if track {
@@ -1301,7 +1302,17 @@ impl Scene {
             self.group_reuse = Some(groups);
             self.tree_stale = true;
         }
-        self.replay_operations(operations, PrimitiveCount::Uncounted);
+        debug_assert!(!track || unpainted.is_empty(), "the slots of a rebuild are those of every operation replayed");
+        let mut at = 0;
+        for range in unpainted {
+            debug_assert!(at <= range.start && range.start <= range.end && range.end <= operations.len());
+            self.replay_operations(&operations[at..range.start], PrimitiveCount::Uncounted);
+            if let Some(rebuilt) = &mut self.rebuilt {
+                *rebuilt += range.len();
+            }
+            at = range.end;
+        }
+        self.replay_operations(&operations[at..], PrimitiveCount::Uncounted);
         debug_assert!(
             self.is_sub_scene || self.rebuilt == Some(operations.len()),
             "an operation of the log is replayed as one operation"
@@ -1388,7 +1399,7 @@ impl Scene {
         self.paint_operations.splice(range, new);
         let operations = mem::take(&mut self.paint_operations);
         let group_base = self.group_base;
-        self.rebuild(&operations, None, group_base, true);
+        self.rebuild(&operations, None, group_base, true, &[]);
         self.paint_operations = operations;
     }
 
@@ -1396,10 +1407,15 @@ impl Scene {
     /// orders worked out again, for a log in which some operations were moved (see
     /// [`Scene::rebuild_from_operations`], which reuses the orders of the log and so is for
     /// operations that were not).
-    pub(crate) fn rebuild_moved(&mut self) {
+    ///
+    /// `unpainted` are ranges of the log, sorted and apart, whose operations the caller vouches change no pixel and
+    /// no draw order (see [`PaintOperation::changes_no_pixel_or_order`]) and are balanced (each layer, mask, text
+    /// clip and group they open they close): replaying one puts nothing in the typed vectors and leaves the scene's
+    /// stacks as they were, so it is counted as replayed and not done. They stay in the log.
+    pub(crate) fn rebuild_moved(&mut self, unpainted: &[Range<usize>]) {
         let operations = mem::take(&mut self.paint_operations);
         let group_base = self.group_base;
-        self.rebuild(&operations, None, group_base, false);
+        self.rebuild(&operations, None, group_base, false, unpainted);
         self.paint_operations = operations;
     }
 
@@ -2229,6 +2245,32 @@ impl PaintOperation {
             operation => matches!(operation.extent(), Extent::Nowhere | Extent::Mark),
         }
     }
+}
+
+/// Whether every layer, group, text clip and replaced mask that `operations` open they close, in order, and none closes
+/// one that was open before them: the part of a log that a scene can leave out without its stacks noticing.
+pub(crate) fn operations_are_balanced(operations: &[PaintOperation]) -> bool {
+    // `true` opens, `false` closes; the number says which kind.
+    let mut open = Vec::new();
+    for operation in operations {
+        let (opens, kind) = match operation {
+            PaintOperation::StartLayer(_) => (true, 0),
+            PaintOperation::EndLayer => (false, 0),
+            PaintOperation::StartGroup { .. } => (true, 1),
+            PaintOperation::EndGroup => (false, 1),
+            PaintOperation::StartTextClip => (true, 2),
+            PaintOperation::EndTextClip => (false, 2),
+            PaintOperation::Replaced { .. } => (true, 3),
+            PaintOperation::EndReplaced => (false, 3),
+            _ => continue,
+        };
+        if opens {
+            open.push(kind);
+        } else if open.pop() != Some(kind) {
+            return false;
+        }
+    }
+    open.is_empty()
 }
 
 fn slot_extent(placement: Placement) -> Extent {
@@ -5180,7 +5222,7 @@ mod tests {
                 if orders_reused {
                     scene.rebuild_from_operations();
                 } else {
-                    scene.rebuild_moved();
+                    scene.rebuild_moved(&[]);
                 }
                 assert_eq!(scene.paint_operations.as_ptr(), log, "the log is the one that was there");
                 assert_eq!(scene.describe_operations(0..scene.len(), false), operations);
@@ -5188,6 +5230,59 @@ mod tests {
                 assert_eq!(drawn(&scene), drawn(&page(green, moved)));
             }
         }
+    }
+
+    #[test]
+    fn a_scene_made_again_without_the_operations_of_a_clipped_away_root_is_the_scene_that_replays_them() {
+        // Two roots that a translate leaves clipped away, one in a group and one beside it, between what draws.
+        let mut scene = scene();
+        scene.insert_primitive(quad(0., 0., 300., 200.));
+        scene.start_group(fade(0.5), mask(), None);
+        scene.insert_primitive(quad(20., 20., 60., 60.));
+        let first = scene.len();
+        scene.push_layer(Bounds::default());
+        scene.insert_primitive(quad(0., 900., 50., 50.));
+        scene.start_text_clip();
+        scene.insert_primitive(glyph(10., 900.));
+        scene.end_text_clip();
+        scene.pop_layer();
+        let first = first..scene.len();
+        scene.insert_primitive(quad(40., 40., 60., 60.));
+        scene.end_group();
+        scene.push_layer(bounds(120., 20., 100., 100.));
+        scene.insert_primitive(quad(130., 30., 20., 20.));
+        let second = scene.len();
+        scene.begin_replaced(true);
+        scene.insert_primitive(glyph(5000., 5.));
+        scene.end_replaced();
+        let second = second..scene.len();
+        scene.insert_primitive(quad(140., 40., 20., 20.));
+        scene.pop_layer();
+        scene.insert_primitive(glyph(10., 150.));
+        scene.finish();
+        for range in [&first, &second] {
+            let operations = &scene.paint_operations[range.clone()];
+            assert!(operations_are_balanced(operations));
+            assert!(operations.iter().all(PaintOperation::changes_no_pixel_or_order));
+        }
+
+        let log = scene.paint_operations.as_ptr();
+        let operations = scene.describe_operations(0..scene.len(), false);
+        scene.rebuild_moved(&[]);
+        let (whole, primitives, orders) = (drawn(&scene), scene.describe_primitives(), scene.order_log.len());
+        for unpainted in [vec![first.clone()], vec![second.clone()], vec![first, second]] {
+            scene.rebuild_moved(&unpainted);
+            assert_eq!(scene.paint_operations.as_ptr(), log, "the log is the one that was there");
+            assert_eq!(scene.describe_operations(0..scene.len(), false), operations, "the operations stay in the log");
+            assert_eq!(drawn(&scene), whole);
+            assert_eq!(scene.describe_primitives(), primitives);
+            assert_eq!(scene.order_log.len(), orders);
+            assert_eq!(scene.rebuilt, None);
+            assert!(scene.group_stack.is_empty() && scene.open_layers.is_empty() && scene.text_clips.is_empty());
+        }
+        // What replays the whole log afterwards is not told that anything was left out.
+        scene.rebuild_from_operations();
+        assert_eq!(drawn(&scene), whole);
     }
 
     #[test]
