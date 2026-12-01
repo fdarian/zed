@@ -26,8 +26,16 @@ use objc::{self, msg_send, sel, sel_impl};
 use parking_lot::Mutex;
 
 use std::{
-    cell::{Cell, RefCell}, collections::HashMap, ffi::c_void, mem, mem::MaybeUninit, ops::Range, ptr,
-    rc::Rc, slice, sync::{Arc, OnceLock},
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    ffi::c_void,
+    mem,
+    mem::MaybeUninit,
+    ops::Range,
+    ptr,
+    rc::Rc,
+    slice,
+    sync::{Arc, OnceLock},
 };
 
 // Exported to metal
@@ -129,8 +137,9 @@ pub struct MetalRenderer {
     presents_with_transaction: bool,
     /// For headless rendering, tracks whether output should be opaque
     opaque: bool,
-    /// How many effect groups deep the scene being encoded is; the group pipelines draw when it is
-    /// not zero.
+    /// How many effect groups deep the scene being encoded is; while it is not zero, the hidden
+    /// quads and the scissors of a damaged frame do not apply, because the group is drawn whole
+    /// into a texture of its own.
     group_depth: Cell<usize>,
     /// Textures for effect groups and their filters, free to be used again.
     texture_pool: TexturePool<metal::Texture>,
@@ -238,6 +247,17 @@ impl MetalRenderer {
     pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Self {
         let device = Self::create_device();
         Self::new_internal(device, None, true, instance_buffer_pool)
+    }
+
+    /// A headless renderer whose device state has not started the pipeline prewarm.
+    #[cfg(test)]
+    fn new_headless_without_prewarm() -> Self {
+        Self::new_sharing(
+            Rc::new(DeviceState::new_without_prewarm(Self::create_device())),
+            None,
+            true,
+            Default::default(),
+        )
     }
 
     fn create_device() -> metal::Device {
@@ -1396,7 +1416,8 @@ impl MetalRenderer {
         }
 
         let command_encoder = command_buffer.new_render_command_encoder(render_pass_descriptor);
-        command_encoder.set_render_pipeline_state(self.shared.deferred_pipelines.paths_rasterization());
+        command_encoder
+            .set_render_pipeline_state(self.shared.deferred_pipelines.paths_rasterization());
         command_encoder.set_vertex_buffer(
             PathRasterizationInputIndex::Vertices as u64,
             Some(&vertex_instance_bindings.buffer),
@@ -1475,7 +1496,7 @@ impl MetalRenderer {
         if range.is_empty() {
             return;
         }
-        let pipelines = self.pipelines();
+        let pipelines = &self.shared.pipelines;
         self.bind_quads(&instance_bindings.quads, viewport_size, command_encoder);
         #[cfg(test)]
         if self.full_quads_only {
@@ -1501,9 +1522,9 @@ impl MetalRenderer {
     fn clear_quad_pipeline(&self) -> &metal::RenderPipelineState {
         #[cfg(test)]
         if self.full_quads_only {
-            return &self.pipelines().quads;
+            return &self.shared.pipelines.quads;
         }
-        &self.pipelines().plain_quads
+        &self.shared.pipelines.plain_quads
     }
 
     fn draw_quad_instances(
@@ -1679,7 +1700,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.set_render_pipeline_state(&self.pipelines().monochrome_sprites);
+        command_encoder.set_render_pipeline_state(&self.shared.pipelines.monochrome_sprites);
         command_encoder.set_vertex_buffer(
             SpriteInputIndex::Vertices as u64,
             Some(&self.shared.unit_vertices),
@@ -1752,7 +1773,7 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.set_render_pipeline_state(&self.pipelines().polychrome_sprites);
+        command_encoder.set_render_pipeline_state(&self.shared.pipelines.polychrome_sprites);
         command_encoder.set_vertex_buffer(
             SpriteInputIndex::Vertices as u64,
             Some(&self.shared.unit_vertices),
@@ -1888,10 +1909,6 @@ impl MetalRenderer {
 /// Offscreen effect groups: each is drawn into a texture of its own, run through its filters,
 /// and composited into the target with its opacity, masks and clip path.
 impl MetalRenderer {
-    fn pipelines(&self) -> &Pipelines {
-        &self.shared.pipelines
-    }
-
     fn acquire_texture(&mut self, width: u32, height: u32) -> metal::Texture {
         if let Some(texture) = self.texture_pool.take(width, height) {
             return texture;
@@ -2275,7 +2292,7 @@ impl MetalRenderer {
         let previous_depth = self.group_depth.replace(1);
         for (layer, (quads, sprites)) in layers.iter().zip(&bindings) {
             self.draw_quad_instances(
-                &self.pipelines().quads,
+                &self.shared.pipelines.quads,
                 quads,
                 0..layer.quads.len(),
                 texture_size,
@@ -3100,7 +3117,9 @@ fn spawn_build<'scope, 'env, T: Send + 'scope>(
     {
         Ok(handle) => Build::Thread(handle),
         Err(error) => {
-            log::warn!("could not start a thread to build the {pipeline} pipeline, building it here: {error}");
+            log::warn!(
+                "could not start a thread to build the {pipeline} pipeline, building it here: {error}"
+            );
             Build::Done(build())
         }
     }
@@ -3110,8 +3129,8 @@ fn spawn_build<'scope, 'env, T: Send + 'scope>(
 /// or effect groups, built when first asked for: a pipeline state costs the driver memory, and
 /// the window's start the time to build it. [`DeferredPipelines::prewarm`] builds them on a
 /// thread of its own as soon as the device state is made, so that the window and its first frame
-/// are made meanwhile and the first use rarely waits. A frame that asks for one that is being built waits for it, and nothing is built twice
-/// (each slot is a `OnceLock`).
+/// are made meanwhile and the first use rarely waits. A frame that asks for one that is being
+/// built waits for it, and nothing is built twice (each slot is a `OnceLock`).
 pub(crate) struct DeferredPipelines {
     device: metal::Device,
     library: metal::Library,
@@ -3204,6 +3223,33 @@ impl DeferredPipelines {
                 build.finish();
             }
         });
+    }
+
+    /// The names of the slots that are built, in the order of the fields.
+    #[cfg(test)]
+    fn built(&self) -> Vec<&'static str> {
+        [
+            (
+                "paths_rasterization",
+                self.paths_rasterization.get().is_some(),
+            ),
+            ("path_sprites", self.path_sprites.get().is_some()),
+            ("shadows", self.shadows.get().is_some()),
+            ("underlines", self.underlines.get().is_some()),
+            ("surfaces", self.surfaces.get().is_some()),
+            ("composite", self.composite.get().is_some()),
+            (
+                "composite_backdrop",
+                self.composite_backdrop.get().is_some(),
+            ),
+            ("filter_color", self.filter_color.get().is_some()),
+            ("blur", self.blur.get().is_some()),
+            ("drop_shadow", self.drop_shadow.get().is_some()),
+            ("mask_combine", self.mask_combine.get().is_some()),
+        ]
+        .into_iter()
+        .filter_map(|(name, built)| built.then_some(name))
+        .collect()
     }
 
     pub(crate) fn paths_rasterization(&self) -> &metal::RenderPipelineState {
@@ -3388,7 +3434,9 @@ fn build_effect_pipeline_state(
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
         .unwrap_or_else(|error| {
-            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+            panic!(
+                "error locating fragment function {fragment_fn_name} for pipeline {label}: {error}"
+            )
         });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
@@ -3414,9 +3462,7 @@ fn build_effect_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .unwrap_or_else(|error| {
-            panic!("could not create render pipeline state {label}: {error}")
-        })
+        .unwrap_or_else(|error| panic!("could not create render pipeline state {label}: {error}"))
 }
 
 /// Mirrors `CompositeParams` in the shaders.
@@ -3791,7 +3837,9 @@ fn build_pipeline_state(
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
         .unwrap_or_else(|error| {
-            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+            panic!(
+                "error locating fragment function {fragment_fn_name} for pipeline {label}: {error}"
+            )
         });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
@@ -3810,9 +3858,7 @@ fn build_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .unwrap_or_else(|error| {
-            panic!("could not create render pipeline state {label}: {error}")
-        })
+        .unwrap_or_else(|error| panic!("could not create render pipeline state {label}: {error}"))
 }
 
 fn build_path_sprite_pipeline_state(
@@ -3832,7 +3878,9 @@ fn build_path_sprite_pipeline_state(
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
         .unwrap_or_else(|error| {
-            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+            panic!(
+                "error locating fragment function {fragment_fn_name} for pipeline {label}: {error}"
+            )
         });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
@@ -3851,9 +3899,7 @@ fn build_path_sprite_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .unwrap_or_else(|error| {
-            panic!("could not create render pipeline state {label}: {error}")
-        })
+        .unwrap_or_else(|error| panic!("could not create render pipeline state {label}: {error}"))
 }
 
 fn build_path_rasterization_pipeline_state(
@@ -3873,7 +3919,9 @@ fn build_path_rasterization_pipeline_state(
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
         .unwrap_or_else(|error| {
-            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+            panic!(
+                "error locating fragment function {fragment_fn_name} for pipeline {label}: {error}"
+            )
         });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
@@ -3896,9 +3944,7 @@ fn build_path_rasterization_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .unwrap_or_else(|error| {
-            panic!("could not create render pipeline state {label}: {error}")
-        })
+        .unwrap_or_else(|error| panic!("could not create render pipeline state {label}: {error}"))
 }
 
 /// The primitives of `items` that draw a pixel inside `scissor` (their drawn bounds under the content mask meet it), in
@@ -6986,7 +7032,9 @@ mod tests {
             window_mask(),
             None,
         );
+        // Two overlapping quads: a lone one would take the fade itself and need no group.
         scene.insert_primitive(solid(26., 14., 10., 10., 0x0000ff));
+        scene.insert_primitive(solid(30., 18., 8., 8., 0x0000ff));
         scene.end_group();
         scene.finish();
         scene
@@ -7000,41 +7048,55 @@ mod tests {
     }
 
     #[test]
-    fn pipelines_built_on_first_use_and_prewarmed_ones_draw_the_same_pixels() {
+    fn pipelines_are_built_by_the_first_frame_that_uses_them() {
         use super::MetalRenderer;
 
         let scene = deferred_pipelines_scene();
         let target_size = size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32));
-        // The renderer starts the prewarm when it is made and draws at once, so each pipeline is
-        // built by the prewarm or by this frame, whichever asks first.
-        let mut renderer = MetalRenderer::new_headless(Default::default());
+        let mut renderer = MetalRenderer::new_headless_without_prewarm();
+        assert!(renderer.shared.deferred_pipelines.built().is_empty());
+
         let first = renderer
             .render_scene_to_image(&scene, target_size)
             .expect("scene should render");
+        // The scene has a shadow, an underline, a path and a fading group with no filters, masks
+        // or backdrop; nothing else is built.
+        assert_eq!(
+            renderer.shared.deferred_pipelines.built(),
+            [
+                "paths_rasterization",
+                "path_sprites",
+                "shadows",
+                "underlines",
+                "composite"
+            ]
+        );
+        assert_deferred_pipelines_scene_pixels(&first);
+
         // A second renderer, drawn with after its prewarm has built everything.
-        let mut warmed = MetalRenderer::new_headless(Default::default());
+        let mut warmed = MetalRenderer::new_headless_without_prewarm();
         warmed.shared.deferred_pipelines.prewarm();
+        assert_eq!(warmed.shared.deferred_pipelines.built().len(), 11);
         let second = warmed
             .render_scene_to_image(&scene, target_size)
             .expect("scene should render");
         assert_eq!(first.as_raw(), second.as_raw());
-        assert_deferred_pipelines_scene_pixels(&first);
     }
 
     #[test]
-    fn a_frame_drawn_while_a_prewarm_is_in_flight_draws_the_same_pixels() {
+    fn a_frame_drawn_while_a_prewarm_runs_on_another_thread_draws_the_same_pixels() {
         use super::MetalRenderer;
         use std::sync::Barrier;
 
         let scene = deferred_pipelines_scene();
         let target_size = size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32));
-        let mut warmed = MetalRenderer::new_headless(Default::default());
+        let mut warmed = MetalRenderer::new_headless_without_prewarm();
         warmed.shared.deferred_pipelines.prewarm();
         let expected = warmed
             .render_scene_to_image(&scene, target_size)
             .expect("scene should render");
 
-        let mut renderer = MetalRenderer::new_headless(Default::default());
+        let mut renderer = MetalRenderer::new_headless_without_prewarm();
         let pipelines = renderer.shared.deferred_pipelines.clone();
         let start = Barrier::new(2);
         let drawn = std::thread::scope(|scope| {
@@ -7049,6 +7111,7 @@ mod tests {
             prewarm.join().expect("the prewarm builds every pipeline");
             drawn
         });
+        assert_eq!(renderer.shared.deferred_pipelines.built().len(), 11);
         assert_eq!(drawn.as_raw(), expected.as_raw());
         assert_deferred_pipelines_scene_pixels(&drawn);
     }

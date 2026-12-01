@@ -6,12 +6,7 @@ use crate::metal_atlas::MetalAtlas;
 use core_video::metal_texture_cache::CVMetalTextureCache;
 use gpui::{DevicePixels, Size, point};
 use metal::{CommandQueue, MTLGPUFamily, MTLResourceOptions};
-use std::{
-    cell::RefCell,
-    ffi::c_void,
-    mem,
-    sync::Arc,
-};
+use std::{cell::RefCell, ffi::c_void, mem, sync::Arc};
 
 #[cfg(not(feature = "runtime_shaders"))]
 const SHADERS_METALLIB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shaders.metallib"));
@@ -45,6 +40,17 @@ pub(crate) struct DeviceState {
 
 impl DeviceState {
     pub(super) fn new(device: metal::Device) -> Self {
+        Self::new_with_prewarm(device, true)
+    }
+
+    /// A state whose deferred pipelines are left unbuilt, so a test can watch which ones a frame
+    /// builds.
+    #[cfg(test)]
+    pub(super) fn new_without_prewarm(device: metal::Device) -> Self {
+        Self::new_with_prewarm(device, false)
+    }
+
+    fn new_with_prewarm(device: metal::Device, prewarm: bool) -> Self {
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .new_library_with_source(&SHADERS_SOURCE_FILE, &metal::CompileOptions::new())
@@ -93,7 +99,9 @@ impl DeviceState {
         // One prewarm per device state: the overlays of a window share this one. It runs while
         // the rest of the state, the window and its first frame are made.
         let deferred_pipelines = Arc::new(DeferredPipelines::new(device.clone(), library));
-        deferred_pipelines.start_prewarm();
+        if prewarm {
+            deferred_pipelines.start_prewarm();
+        }
 
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));

@@ -56,8 +56,15 @@ mod tests {
             overlay.shared.pipelines.quads.as_ptr()
         );
         assert_eq!(
-            base.shared.deferred_pipelines.paths_rasterization().as_ptr(),
-            overlay.shared.deferred_pipelines.paths_rasterization().as_ptr()
+            base.shared
+                .deferred_pipelines
+                .paths_rasterization()
+                .as_ptr(),
+            overlay
+                .shared
+                .deferred_pipelines
+                .paths_rasterization()
+                .as_ptr()
         );
         assert_ne!(base.layer_ptr(), overlay.layer_ptr());
     }
