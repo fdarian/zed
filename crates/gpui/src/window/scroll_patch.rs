@@ -75,6 +75,7 @@ use crate::scroll_routing::ScrollerId;
 pub(crate) use crate::taffy::ScrollerPlace;
 use crate::{DefiniteLength, ListState};
 use shift::ShiftPlan;
+use std::cell::OnceCell;
 
 mod div;
 mod shift;
@@ -2202,12 +2203,14 @@ impl Window {
     }
 
     /// How the run at `index` is put `shift` further: made from its recording, and checked before anything is written.
+    /// `places` is, for a root of a `div`, where the frame holds each of its hitboxes, made when a root needs it: a root
+    /// whose hitboxes are in the range its run holds, in order, is put by the range as a row of a list is.
     fn plan_run_move(
         &self,
         index: usize,
         run: &ScrollRun,
         shift: Point<Pixels>,
-        places: Option<&FxHashMap<HitboxId, usize>>,
+        places: Option<&OnceCell<FxHashMap<HitboxId, usize>>>,
     ) -> Result<ScrollMove, ScrollApplyDecline> {
         let total = run.delta + shift;
         let source = self.peek_element_state(&run.id, |state: &RetainedState| {
@@ -2218,12 +2221,17 @@ impl Window {
             return Err(ScrollApplyDecline::Operations);
         }
         let clip = self.replay_clip(&run.paint_mask);
-        let hitbox_at = match places {
+        let hitboxes = &self.rendered_frame.hitboxes;
+        let by_range = places.is_none()
+            || hitboxes.get(run.hitboxes.clone()).is_some_and(|held| {
+                held.len() == run.hitbox_ids.len() && held.iter().zip(&run.hitbox_ids).all(|(hitbox, id)| hitbox.id == *id)
+            });
+        let hitbox_at = match places.filter(|_| !by_range) {
             None => {
                 if source.hitboxes.hitboxes.len() != run.hitboxes.len() {
                     return Err(ScrollApplyDecline::Hitboxes);
                 }
-                for (recorded, shown) in source.hitboxes.hitboxes.iter().zip(&self.rendered_frame.hitboxes[run.hitboxes.clone()]) {
+                for (recorded, shown) in source.hitboxes.hitboxes.iter().zip(&hitboxes[run.hitboxes.clone()]) {
                     if recorded.id != shown.id || (recorded.unclipped && !total.is_zero()) {
                         return Err(ScrollApplyDecline::Hitboxes);
                     }
@@ -2234,6 +2242,7 @@ impl Window {
                 if source.hitboxes.hitboxes.len() != run.hitbox_ids.len() {
                     return Err(ScrollApplyDecline::Hitboxes);
                 }
+                let places = places.get_or_init(|| self.hitbox_places());
                 let mut at = Vec::with_capacity(run.hitbox_ids.len());
                 for (recorded, id) in source.hitboxes.hitboxes.iter().zip(&run.hitbox_ids) {
                     match places.get(id) {

@@ -9,7 +9,7 @@
 //! it: anything else needs a build, and the frame is built whole (the causes under
 //! [`ScrollPatchReason::NotRelocatable`]).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use super::*;
 use crate::elements::snap_scroll_offset;
@@ -374,6 +374,18 @@ impl Window {
         self.rendered_frame.hitboxes.iter().enumerate().map(|(ix, hitbox)| (hitbox.id, ix)).collect()
     }
 
+    /// Where the frame holds the hitboxes with these ids, for the few a translate looks for that no root's range says.
+    fn hitboxes_with_ids(&self, ids: &[HitboxId]) -> FxHashMap<HitboxId, usize> {
+        let wanted: FxHashSet<HitboxId> = ids.iter().copied().collect();
+        let mut found = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
+        for (ix, hitbox) in self.rendered_frame.hitboxes.iter().enumerate() {
+            if wanted.contains(&hitbox.id) {
+                found.insert(hitbox.id, ix);
+            }
+        }
+        found
+    }
+
     /// Classifies the frame drawn after the scroll of a `div`, as [`Window::scroll_verdict`] does for a list.
     pub(super) fn div_verdict(&self, view: EntityId, cx: &App) -> Verdict {
         use ScrollPatchReason as Reason;
@@ -504,7 +516,7 @@ impl Window {
         if unrooted_ops > 0 {
             held.cause(ScrollPatchCause::Unrooted);
         } else if !div.unrooted.is_empty() {
-            let at = self.hitbox_places();
+            let at = self.hitboxes_with_ids(&div.unrooted);
             let movable = div.unrooted.iter().all(|id| {
                 at.get(id).is_some_and(|ix| {
                     let hitbox = &self.rendered_frame.hitboxes[*ix];
@@ -619,7 +631,9 @@ impl Window {
         if div.translated.as_ref().is_some_and(|owner| !(owner.ready)()) {
             return Err(ScrollApplyDecline::Window);
         }
-        let places = self.hitbox_places();
+        // Of every hitbox of the frame, which only a root that a stacking context took the hitboxes of, one that comes in, and
+        // one that leaves need: the other roots are found by the range they hold.
+        let places = OnceCell::new();
         let mut moves = Vec::new();
         let mut membership = MembershipPlan::default();
         for (index, run) in self.div_runs(div.id) {
@@ -629,7 +643,7 @@ impl Window {
                     .flatten()
                     .ok_or(ScrollApplyDecline::Row)?;
                 let edit = RunEdit { from: index, removed: 1, added: Vec::new(), by_position: true };
-                let removal = self.plan_root_removal(&part, run.lifted.then_some(&places), edit).ok_or(ScrollApplyDecline::Splice)?;
+                let removal = self.plan_root_removal(&part, run.lifted.then(|| places.get_or_init(|| self.hitbox_places())), edit).ok_or(ScrollApplyDecline::Splice)?;
                 membership.removals.push(removal);
                 membership.removed += 1;
                 continue;
@@ -648,7 +662,7 @@ impl Window {
                 .peek_element_state(&run.id, |state: &RetainedState| state.frame_part(self))
                 .flatten()
                 .ok_or(ScrollApplyDecline::Row)?;
-            let at = self.plan_root_entry(&part, &places, entering.follows).ok_or(ScrollApplyDecline::Splice)?;
+            let at = self.plan_root_entry(&part, places.get_or_init(|| self.hitbox_places()), entering.follows).ok_or(ScrollApplyDecline::Splice)?;
             let (around, lift_z) = run.around.clone().zip(run.lift_z).ok_or(ScrollApplyDecline::Row)?;
             let anchor = match entering.follows {
                 true => (*run.hitbox_ids.last().ok_or(ScrollApplyDecline::Hitboxes)?, true),
@@ -671,8 +685,9 @@ impl Window {
             });
         }
         let thumbs = self.plan_thumb_moves(prediction)?;
+        let unrooted = self.hitboxes_with_ids(&div.unrooted);
         for id in &div.unrooted {
-            let ix = *places.get(id).ok_or(ScrollApplyDecline::Hitboxes)?;
+            let ix = *unrooted.get(id).ok_or(ScrollApplyDecline::Hitboxes)?;
             let moved = self.rendered_frame.hitboxes[ix].scrolled_by(prediction.shift).ok_or(ScrollApplyDecline::Hitboxes)?;
             membership.scrolled_hitboxes.push((*id, moved));
         }
@@ -688,7 +703,8 @@ impl Window {
     ) -> Option<(ScrollTranslated, ScrollTranslation)> {
         // By id: a root that was taken out of the frame took its hitboxes with it, and the places moved.
         if !scrolled_hitboxes.is_empty() {
-            let places = self.hitbox_places();
+            let ids: Vec<HitboxId> = scrolled_hitboxes.iter().map(|(id, _)| *id).collect();
+            let places = self.hitboxes_with_ids(&ids);
             for (id, hitbox) in scrolled_hitboxes {
                 let ix = *places.get(&id).expect("a hitbox no root holds is still in the frame the translate writes");
                 self.rendered_frame.hitboxes[ix] = hitbox;
