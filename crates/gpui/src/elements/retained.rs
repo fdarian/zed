@@ -593,7 +593,7 @@ impl RetainedState {
                 }
             }
             if let Some(relocation) = &recorded.relocation {
-                text.push_str(&relocation.describe());
+                text.push_str(&relocation.describe("handle "));
             }
             text
         };

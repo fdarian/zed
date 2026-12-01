@@ -737,7 +737,7 @@ impl PlainPaint {
         let recorded = self.recorded.borrow();
         match &recorded.paint {
             Some(paint) if self.origin.paint_now().1 == window.building_serial() => {
-                let handles = self.relocation.borrow().as_ref().map(Relocation::describe).unwrap_or_default();
+                let handles = self.relocation.borrow().as_ref().map(|relocation| relocation.describe(CELL_HANDLE)).unwrap_or_default();
                 format!("\nlifted\n{}{handles}", paint.describe(window, loose))
             }
             _ => "\nlifted (not painted)".to_owned(),
@@ -1584,6 +1584,9 @@ fn covers(outer: &Bounds<Pixels>, inner: &Bounds<Pixels>) -> bool {
             && outer.bottom() >= inner.bottom())
 }
 
+/// Begins the line of what a lifted cell holds outside the frame, in the text of a subtree.
+pub(crate) const CELL_HANDLE: &str = "lifted handle ";
+
 /// Something a subtree holds outside the frame that is moved with it, such as the bounds of a text
 /// that a handle outside the frame reads.
 #[derive(Clone)]
@@ -1706,12 +1709,13 @@ impl Relocation {
         }
     }
 
-    pub(crate) fn describe(&self) -> String {
+    /// What the handles hold now, a line each that begins with `prefix`: the prefix says whose they are (see
+    /// [`CELL_HANDLE`]), for a text that leaves out the lines of a cell that holds nothing.
+    pub(crate) fn describe(&self, prefix: &str) -> String {
         self.handles
             .iter()
-            .map(|handle| (handle.describe)())
-            .collect::<Vec<_>>()
-            .join("\n")
+            .map(|handle| format!("{prefix}{}\n", (handle.describe)()))
+            .collect()
     }
 }
 
@@ -3594,9 +3598,9 @@ fn strip_empty_replaced(text: &str) -> String {
     out
 }
 
-/// `text` without the cells of lifted boxes that hold nothing. A box that escapes a clip, in a
-/// subtree recorded in a region that reaches past that clip, has a cell in the recording where a
-/// build, which culls the box there, has none.
+/// `text` without the cells of lifted boxes that hold nothing, and what they hold outside the frame. A box that
+/// escapes a clip, in a subtree recorded in a region that reaches past that clip, has a cell in the recording where
+/// a build, which culls the box there, has none.
 fn strip_empty_cells(text: &str) -> String {
     const EMPTY: [&str; 8] = [
         "lifted",
@@ -3617,6 +3621,9 @@ fn strip_empty_cells(text: &str) -> String {
                 kept.pop();
             }
             at += EMPTY.len();
+            while lines.get(at).is_some_and(|line| line.starts_with(CELL_HANDLE)) {
+                at += 1;
+            }
         } else {
             kept.push(lines[at]);
             at += 1;
@@ -3754,6 +3761,30 @@ mod subtree_text_tests {
         let shown = strict("Quad red\nlisteners 4 0 handlers 0\n");
         let built = strict("Quad red\nlisteners 2 0 handlers 0\n");
         assert!(difference(&shown, &built).is_some());
+    }
+
+    /// A lifted cell that holds nothing, with the lines of what it holds outside the frame.
+    fn empty_cell(handles: &str) -> String {
+        format!(
+            "\nlifted\ntab stops []\na11y []\nchildren []\nauthors []\nfocusables []\nbounds []\nactions 0 focus None None asked false\n{handles}"
+        )
+    }
+
+    #[test]
+    fn an_empty_cell_of_a_region_goes_with_what_it_holds_outside_the_frame() {
+        // A build culls the box that has the cell and records nothing of it, the bounds of a text in it included.
+        let handles = "lifted handle text bounds None\nlifted handle scroll bounds Bounds\n";
+        let cell = empty_cell(handles);
+        let region = SubtreeText::new(true, &format!("Quad red\n{cell}"), &format!("Quad red\n{cell}"));
+        let build = strict("Quad red\n");
+        assert_eq!(difference(&region, &build), None);
+        assert_eq!(difference(&build, &region), None);
+
+        // And the handles of the subtree itself, which follow its cells, are kept.
+        let own = "handle text bounds Some\n";
+        let region = SubtreeText::new(true, &format!("Quad red\n{cell}{own}"), &format!("Quad red\n{cell}{own}"));
+        assert!(difference(&region, &strict("Quad red\n")).is_some());
+        assert_eq!(difference(&region, &strict(&format!("Quad red\n{own}"))), None);
     }
 
     #[test]
