@@ -186,6 +186,12 @@ pub struct FrameWorkCounters {
     /// Draw orders that were worked out with a scene's bounds tree: the cost of the number of
     /// primitives a scene holds, which a scene made again from the orders it had does not pay.
     pub bounds_inserts: u64,
+    /// Runs of recorded primitives that a replay put into the scene in one pass (see
+    /// `Scene::replay_translated`), where the other primitives are placed one at a time.
+    pub bulk_runs: u64,
+    /// Primitives of those runs that were put into the scene, a subset of the painted and
+    /// replayed ones, so `bulk_primitives / replayed_primitives` says how much of a replay is bulk.
+    pub bulk_primitives: u64,
     /// Glyphs that were rasterized because the atlas did not have them. A glyph of a patchable root
     /// that the clip hides is not.
     pub rasterized_glyphs: u64,
@@ -200,6 +206,8 @@ impl FrameWorkCounters {
         self.painted_primitives += other.painted_primitives;
         self.replayed_primitives += other.replayed_primitives;
         self.bounds_inserts += other.bounds_inserts;
+        self.bulk_runs += other.bulk_runs;
+        self.bulk_primitives += other.bulk_primitives;
         self.rasterized_glyphs += other.rasterized_glyphs;
     }
 }
