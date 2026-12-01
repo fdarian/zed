@@ -4274,7 +4274,12 @@ impl Window {
     /// method directly for decorative motion, check [`App::reduce_motion`]
     /// and skip the frame request when it is set.
     pub fn request_animation_frame(&self) {
-        let entity = self.current_view();
+        self.request_animation_frame_of(self.current_view());
+    }
+
+    /// [`Self::request_animation_frame`] for the view `entity`, which an owner that asks outside the draw (deferred from it) has no
+    /// rendered view to take.
+    pub fn request_animation_frame_of(&self, entity: EntityId) {
         self.on_next_frame(move |_, cx| cx.notify_animation_frame(entity));
     }
 
