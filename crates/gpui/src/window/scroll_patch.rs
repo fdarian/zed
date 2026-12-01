@@ -1116,6 +1116,8 @@ pub(crate) struct ScrollPatchWindow {
     gate: Option<ScrollPatchGate>,
     removals: Option<ScrollPatchRemovals>,
     running: Option<ScrollPatchRunning>,
+    /// The rows of the overdraw are being built to be measured ([`Window::is_measuring_overdraw`]).
+    measuring_overdraw: bool,
     predicted: Option<Prediction>,
     counters: ScrollPatchCounters,
 }
@@ -1173,6 +1175,13 @@ impl Window {
     /// the roots of a `div` are not built again by a translate. Asked once per classified frame, after the gate.
     pub fn set_scroll_patch_running(&mut self, running: Option<Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>>) {
         self.scroll_patch.running = running;
+    }
+
+    /// Whether the rows being built are built to be measured, as the overdraw of the list that scrolled is before a frame that moves the
+    /// rows is classified: they are laid out and not painted, and the frame callbacks they ask for are dropped, so a row that wants
+    /// the next frame asked for by it must not note that it did.
+    pub fn is_measuring_overdraw(&self) -> bool {
+        self.scroll_patch.measuring_overdraw
     }
 
     /// Whether a scroll was noted that no draw has classified yet: the draw that comes may translate what the scroll moved,
@@ -1635,7 +1644,9 @@ impl Window {
         let callbacks_from = self.next_frame_callbacks.borrow().len();
         let saved = self.enter_surroundings_in(prepaint.layout_scope, &prepaint.surroundings);
         self.invalidator.set_phase(DrawPhase::Prepaint);
+        self.scroll_patch.measuring_overdraw = true;
         state.measure_overdraw(height, &padding, content_width, &mut *render_item.borrow_mut(), self, cx);
+        self.scroll_patch.measuring_overdraw = false;
         self.leave_surroundings(saved);
         let callbacks = callbacks_from..self.next_frame_callbacks.borrow().len();
         self.forget_frame_callbacks(&[callbacks]);
