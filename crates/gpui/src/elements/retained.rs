@@ -96,6 +96,7 @@ pub fn retained(
         translates: false,
         lift_z: None,
         cull_outset: None,
+        reach_outset: None,
         overscan: None,
         patchable: false,
         relayout: false,
@@ -167,6 +168,7 @@ pub struct Retained {
     translates: bool,
     lift_z: Option<i32>,
     cull_outset: Option<Edges<Pixels>>,
+    reach_outset: Option<Edges<Pixels>>,
     overscan: Option<Pixels>,
     patchable: bool,
     relayout: bool,
@@ -237,6 +239,15 @@ impl Retained {
     /// ([`Element::cull_outset`]). The owner vouches for the whole subtree, as that asks.
     pub fn cull_outset(mut self, outset: Option<Edges<Pixels>>) -> Self {
         self.cull_outset = outset;
+        self
+    }
+
+    /// Says how far past its box the subtree draws and is hit where layout puts it, for a scroll that puts the subtree
+    /// elsewhere without building it to tell whether it is clear of the clip. It is [`Self::cull_outset`] for a subtree
+    /// the parent cannot place from its own box (an `absolute` one): the layout of the page places it, so the reach is
+    /// still bounded by what is painted. The owner vouches for the whole subtree. Never used to cull.
+    pub fn reach_outset(mut self, outset: Option<Edges<Pixels>>) -> Self {
+        self.reach_outset = outset;
         self
     }
 
@@ -766,7 +777,7 @@ impl Element for Retained {
             // from here, and a root of a `div` against the clip: see `ScrollRun::reach`.
             let reach = (window.content_mask().is_rounded() || window.scroll_patch_in_div()).then(|| {
                 let root = self.root(global_id, window);
-                window.painted_reach(root, bounds, self.cull_outset)
+                window.painted_reach(root, bounds, self.reach_outset.or(self.cull_outset))
             });
             window.scroll_patch_end_root_prepaint(
                 global_id,
