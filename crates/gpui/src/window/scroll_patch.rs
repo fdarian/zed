@@ -80,6 +80,7 @@ mod div;
 mod shift;
 
 pub(crate) use div::{DivFrame, DivScroll};
+use div::move_with_the_content;
 pub use div::{ScrollTranslated, ScrollTranslation};
 
 /// Why a frame drawn after a list scroll is not a pure translate of the frame shown, the first of
@@ -970,6 +971,8 @@ struct Prediction {
     thumbs: Vec<(usize, Option<Bounds<Pixels>>)>,
     /// For the scroll of a `div`: the offset it is at, and `list` is the scroller. Its content moves by `shift`.
     div: Option<Point<Pixels>>,
+    /// For the scroll of a `div`: the operations no root holds that move by `shift` as they are, by place in the frame, ascending.
+    loose: Vec<usize>,
     /// For the scroll of a `div`: the children the commit put in.
     entering: Vec<ScrollEntering>,
     /// For the scroll of a `div`: the roots of the content that the commit took out, which the frame takes out of the
@@ -1798,6 +1801,7 @@ impl Window {
                 deltas: places.into_iter().map(|(run, total, _)| (run.id.clone(), total)).collect(),
                 thumbs,
                 div: None,
+                loose: Vec::new(),
                 entering: Vec::new(),
                 leaving: Vec::new(),
             }),
@@ -2758,6 +2762,13 @@ impl Window {
             run.reach = run.reach.map(|reach| Bounds::new(reach.origin + moved_by, reach.size));
             run.delta = movement.total;
             roots.push((run.id.clone(), movement.total, run.hook.clone()));
+        }
+        for ix in &prediction.loose {
+            let operation = &mut self.rendered_frame.scene.paint_operations[*ix];
+            moved_extents.push(operation.extent());
+            move_with_the_content(operation, prediction.shift.scale(scale_factor));
+            moved_extents.push(operation.extent());
+            moved_ranges.push(*ix..*ix + 1);
         }
         let shifted = shift
             .filter(|shift| shift.holds(&moved_extents))

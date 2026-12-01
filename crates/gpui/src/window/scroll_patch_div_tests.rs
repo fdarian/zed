@@ -53,6 +53,8 @@ enum Layer {
     Sticky,
     /// A positioned child with a `z-index`, which its stacking context paints.
     ZIndex,
+    /// A box that paints inside a box that clips it, which is not under the clip of the scroller.
+    Clipped,
 }
 
 #[derive(Clone)]
@@ -67,6 +69,8 @@ struct Page {
     /// The box that holds them has a hitbox, or paints.
     spacer_hitbox: bool,
     spacer_paints: bool,
+    /// A childless box of 1 px that paints, after each root.
+    dividers: bool,
     /// The roots have a hitbox.
     hitboxes: bool,
     /// Another scroller in the content.
@@ -148,7 +152,10 @@ impl Render for Page {
         // A view that renders draws every commit.
         page.pending.borrow_mut().clear();
         page.entered.borrow_mut().clear();
-        let rows: Vec<_> = (0..ROWS).filter(|ix| !page.removed.borrow().contains(ix)).map(|ix| page.row(ix)).collect();
+        let rows: Vec<_> = (0..ROWS)
+            .filter(|ix| !page.removed.borrow().contains(ix))
+            .flat_map(|ix| std::iter::once(page.row(ix)).chain(page.dividers.then(|| page.divider(ix))))
+            .collect();
         let scroller = div()
             .id("scroller")
             .w(px(100.))
@@ -217,6 +224,7 @@ impl Render for Page {
                 scroller.child(sticky)
             }
             Layer::ZIndex => scroller.child(div().id("raised").relative().z_index(1).w(px(10.)).h(px(10.)).bg(crate::red())),
+            Layer::Clipped => scroller.child(div().id("clipper").overflow_hidden().w(px(20.)).h(px(20.)).child(div().w(px(10.)).h(px(10.)).bg(crate::red()))),
         };
         let scroller = match &self.header {
             Some(height) => scroller.child(div().id("header").h(px(height.get()))),
@@ -295,6 +303,16 @@ impl Page {
         groups
     }
 
+    /// The box of 1 px after the root `ix`.
+    fn divider(&self, ix: usize) -> crate::AnyElement {
+        let divider = div().id(("divider", ix)).w(px(80.)).h(px(1.)).bg(crate::black());
+        match (self.spacer, self.horizontal) {
+            (true, false) => divider.absolute().top(px(ix as f32 * ROW + ROW - 1.)).into_any_element(),
+            (true, true) => divider.absolute().left(px(ix as f32 * ROW + ROW - 1.)).into_any_element(),
+            (false, _) => divider.into_any_element(),
+        }
+    }
+
     /// The root of the row `ix`, as the page builds it.
     fn row(&self, ix: usize) -> crate::AnyElement {
         let hitboxes = self.hitboxes;
@@ -303,6 +321,7 @@ impl Page {
         let row_context = self.row_context;
         let row_escapes = self.row_escapes;
         let spacer = self.spacer;
+        let dividers = self.dividers;
         let horizontal = self.horizontal;
         let z = if ix < 4 { self.stay_z } else { 0 };
         let nudge = self.nudge.get();
@@ -310,7 +329,9 @@ impl Page {
         let mut row = retained(("row", ix), self.key.get(), move |_, _| {
             let row = div().id(("row", ix)).bg(crate::hsla(ix as f32 / 100., 0.5, 0.5, 1.));
             let row = if z == 0 { row } else { row.z_index(z) };
-            let row = if horizontal { row.w(px(ROW)).h(px(80.)) } else { row.w(px(80.)).h(px(ROW)) };
+            // A divider in the flow is part of the pitch of the roots.
+            let height = if dividers && !spacer { ROW - 1. } else { ROW };
+            let row = if horizontal { row.w(px(ROW)).h(px(80.)) } else { row.w(px(80.)).h(px(height)) };
             let row = match (spacer, horizontal) {
                 (true, true) => row.absolute().left(px(ix as f32 * ROW)),
                 (true, false) => row.absolute().top(px(ix as f32 * ROW + pushed)),
@@ -465,6 +486,7 @@ impl Page {
             spacer: true,
             spacer_hitbox: false,
             spacer_paints: false,
+            dividers: false,
             hitboxes: true,
             nested: false,
             row_scroller: false,
@@ -607,12 +629,51 @@ fn roots_that_are_not_relocatable_are_not_runs(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn what_the_scroller_paints_that_no_root_holds_is_unrooted(cx: &mut TestAppContext) {
+fn what_the_scroller_paints_that_no_root_holds_and_is_not_under_its_clip_is_unrooted(cx: &mut TestAppContext) {
     let mut page = Page::standard();
-    page.spacer_paints = true;
+    page.layer = Layer::Clipped;
     let fixture = Fixture::open(cx, page);
     fixture.scroll(cx, 10., 12., 5.);
     only(&fixture.counters(cx), ScrollPatchReason::NotRelocatable, &[ScrollPatchCause::Unrooted]);
+}
+
+#[gpui::test]
+fn a_box_that_paints_among_the_roots_moves_with_the_scroll(cx: &mut TestAppContext) {
+    // The quads that no root holds and are under the clip of the scroller are moved by the translate: a box behind
+    // the roots, a box of 1 px between them that comes in and goes out of the clip, and a box with a z-index.
+    let wheels = [5., 5., 7., -3., -4., 6., 2., -2., 1., 9., 9., 9., -1., -1., -2., 20., 40.];
+    let variants: [(&str, fn(&mut Page)); 6] = [
+        ("a box behind the roots", |page| page.spacer_paints = true),
+        ("dividers in an absolute box", |page| page.dividers = true),
+        ("dividers in the flow", |page| {
+            page.spacer = false;
+            page.dividers = true;
+        }),
+        ("dividers in the flow of roots that are not culled", |page| {
+            page.spacer = false;
+            page.culls = false;
+            page.dividers = true;
+        }),
+        ("a box behind the roots and dividers", |page| {
+            page.spacer_paints = true;
+            page.dividers = true;
+        }),
+        ("a box with a z-index", |page| page.layer = Layer::ZIndex),
+    ];
+    for (what, vary) in variants {
+        let page = || {
+            let mut page = Page::standard();
+            vary(&mut page);
+            page
+        };
+        let (translated, counters) = after_wheels(cx, page(), true, &wheels);
+        let (built, off) = after_wheels(cx, page(), false, &wheels);
+        assert_eq!(off.frames, 0, "{off:?}");
+        assert!(counters.patched >= 6, "{what}: {counters:?}");
+        assert_eq!(counters.mispredicted, 0, "{what}: {counters:?}");
+        assert_eq!(counters.held_cause(ScrollPatchCause::Unrooted), 0, "{what}: {counters:?}");
+        assert_the_same(&translated, &built, &counters, what);
+    }
 }
 
 #[gpui::test]
@@ -887,15 +948,6 @@ fn what_holds_the_content_in_an_order_of_its_own_is_layered(cx: &mut TestAppCont
         assert_eq!((counters.frames, counters.eligible), (1, 0), "{counters:?}");
         assert_eq!(counters.held_cause(ScrollPatchCause::Layered), 1, "a stacking context: {counters:?}");
     }
-}
-
-#[gpui::test]
-fn a_child_with_a_z_index_is_what_no_root_holds(cx: &mut TestAppContext) {
-    let mut page = Page::standard();
-    page.layer = Layer::ZIndex;
-    let fixture = Fixture::open(cx, page);
-    fixture.scroll(cx, 10., 12., 5.);
-    only(&fixture.counters(cx), ScrollPatchReason::NotRelocatable, &[ScrollPatchCause::Unrooted]);
 }
 
 #[gpui::test]
