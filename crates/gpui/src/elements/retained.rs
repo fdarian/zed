@@ -146,13 +146,6 @@ pub enum RetainedPhase {
     /// when it was built, at the place the context paints the element; inside the brackets of the
     /// recordings that are open around the subtree when it is replayed.
     LiftedPaint(u32),
-    /// A frame that moved the rows of a list in place (`window::scroll_patch`) put
-    /// the subtree, which the frame shown already had, another place: the listener is given how
-    /// far from where it was recorded it is now, as for [`RetainedPhase::Prepaint`], and this is
-    /// how far it moved from where the frame shown had it. What the frame shown wrote of the
-    /// subtree outside the frame is where the frame shown put it, and is moved by this much
-    /// (not written again: that would write it twice).
-    Scrolled(Point<Pixels>),
 }
 
 type Build = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;

@@ -129,6 +129,8 @@ impl Render for Page {
                 if let Some(overscan) = page.overscan {
                     row = row.relocatable(px(overscan));
                 }
+                // The owner of the rows has a listener on each, as Ghia has, which the move of a translate is told through.
+                row = row.on_replay_translated(|_, _, _, _| {});
                 // A row under a rounded clip is judged against its corners by the extent its owner vouches for.
                 if page.rounded {
                     row = row.cull_outset(Some(crate::Edges::all(px(0.))));
@@ -467,6 +469,27 @@ fn a_row_the_owner_says_runs_is_built_again_in_each_of_many_steps(cx: &mut TestA
     assert_eq!((counters.frames, counters.patched, counters.mispredicted), (6, 6, 0), "{counters:?}");
     assert!(counters.rows_rebuilt >= 6, "{counters:?}");
     assert_eq!(counters.apply_declines(ScrollApplyDecline::Splice), 0, "{counters:?}");
+}
+
+#[gpui::test]
+fn the_owner_is_told_once_of_every_row_a_translate_moves_with_how_far_they_moved(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, Some(100.), false);
+    let told: Rc<RefCell<Vec<(crate::Point<crate::Pixels>, Vec<GlobalElementId>)>>> = Rc::default();
+    fixture.with_window(cx, |window| {
+        let told = told.clone();
+        window.set_scroll_patch_moved(Some(Rc::new(move |_, _, shift, roots| told.borrow_mut().push((shift, roots.to_vec())))));
+    });
+    fixture.scroll(cx, 10., 10., 5.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.patched, counters.mispredicted), (1, 0), "{counters:?}");
+    let told = told.borrow();
+    assert_eq!(told.len(), 1, "once for the translate, not once for each row");
+    assert_eq!(told[0].0, point(px(0.), px(-5.)));
+    // Every row that stays is among them: the ones in view and the ones in the overdraw, which are clipped away.
+    assert!(told[0].1.len() >= 4, "{:?}", told[0].1);
+    let mut unique = told[0].1.clone();
+    unique.dedup();
+    assert_eq!(unique.len(), told[0].1.len());
 }
 
 #[gpui::test]

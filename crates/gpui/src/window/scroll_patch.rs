@@ -69,7 +69,7 @@ use super::patch::Surroundings;
 use super::patch_splice::{EntryPoint, HITBOXES, OPERATIONS, RowPart, Splice};
 use super::a11y::{A11yFate, A11yRowEdit, A11yRowParts, A11yScrollEdit};
 use super::retained::Effects;
-use crate::elements::{ListFrame, ReplayHook, RetainedPhase, RetainedState, ScrollMiss, ScrollSource};
+use crate::elements::{ListFrame, ReplayHook, RetainedState, ScrollMiss, ScrollSource};
 use crate::scene::{Extent, PaintOperation, RecordedReach, ReplayClip, TranslatedOperations};
 use crate::scroll_routing::ScrollerId;
 pub(crate) use crate::taffy::ScrollerPlace;
@@ -1105,6 +1105,7 @@ impl ScrollEntered {
 pub(crate) type ScrollPatchSettled = Rc<dyn Fn(&mut Window, &mut App, crate::ScrollKey)>;
 pub(crate) type ScrollPatchRegistries = Rc<dyn Fn(&Window) -> String>;
 pub(crate) type ScrollPatchRunning = Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>;
+pub(crate) type ScrollPatchMoved = Rc<dyn Fn(&mut Window, &mut App, Point<Pixels>, &[GlobalElementId])>;
 
 #[derive(Default)]
 pub(crate) struct ScrollPatchWindow {
@@ -1118,6 +1119,7 @@ pub(crate) struct ScrollPatchWindow {
     gate: Option<ScrollPatchGate>,
     removals: Option<ScrollPatchRemovals>,
     running: Option<ScrollPatchRunning>,
+    moved: Option<ScrollPatchMoved>,
     /// The rows being built are built to be measured and not painted ([`Window::is_measuring_rows`]).
     measuring_rows: bool,
     predicted: Option<Prediction>,
@@ -1177,6 +1179,16 @@ impl Window {
     /// the roots of a `div` are not built again by a translate. Asked once per classified frame, after the gate.
     pub fn set_scroll_patch_running(&mut self, running: Option<Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>>) {
         self.scroll_patch.running = running;
+    }
+
+    /// Lets the owner of the window move what it keeps outside the frame for the roots a translate moves, once per translate and
+    /// not once per root: `moved` is given how far each of them moved from where the frame shown had it (the same for all), and
+    /// the roots, in the order of the frame, among them the ones that are clipped away where they were and where they go. Only a
+    /// root that has a replay hook ([`Retained::on_replay_translated`]) is among them. It runs after the callbacks of the thumbs
+    /// and before the `on_scroll_translated` callback of a scroller of a `div`; the registries of the owner are as the frame shown
+    /// left them until it runs.
+    pub fn set_scroll_patch_moved(&mut self, moved: Option<Rc<dyn Fn(&mut Window, &mut App, Point<Pixels>, &[GlobalElementId])>>) {
+        self.scroll_patch.moved = moved;
     }
 
     /// Whether the rows being built are built to be measured and not painted: the overdraw of the list that scrolled, before a frame
@@ -2759,7 +2771,7 @@ impl Window {
             let moved_by = movement.total - run.delta;
             run.reach = run.reach.map(|reach| Bounds::new(reach.origin + moved_by, reach.size));
             run.delta = movement.total;
-            roots.push((run.id.clone(), movement.total, run.hook.clone()));
+            roots.push((run.id.clone(), movement.total, run.hook.is_some()));
         }
         let shifted = shift
             .filter(|shift| shift.holds(&moved_extents))
@@ -2850,14 +2862,18 @@ impl Window {
         for moved in bars {
             moved(self, cx);
         }
-        for (id, total, hook) in roots {
+        let mut hooked = Vec::with_capacity(roots.len());
+        for (id, total, has_hook) in roots {
             let key = (id, TypeId::of::<RetainedState>());
             self.retained_state_mut(&key)
                 .expect("a root that a scroll patch moves has its state")
                 .scrolled_to(total);
-            if let Some(hook) = hook {
-                hook(RetainedPhase::Scrolled(prediction.shift), total, self, cx);
+            if has_hook {
+                hooked.push(key.0);
             }
+        }
+        if let Some(moved) = self.scroll_patch.moved.clone() {
+            moved(self, cx, prediction.shift, &hooked);
         }
         if let Some((owner, translation)) = translated {
             (owner.run)(self, cx, translation);
