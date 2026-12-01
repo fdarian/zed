@@ -1116,8 +1116,8 @@ pub(crate) struct ScrollPatchWindow {
     gate: Option<ScrollPatchGate>,
     removals: Option<ScrollPatchRemovals>,
     running: Option<ScrollPatchRunning>,
-    /// The rows of the overdraw are being built to be measured ([`Window::is_measuring_overdraw`]).
-    measuring_overdraw: bool,
+    /// The rows being built are built to be measured and not painted ([`Window::is_measuring_rows`]).
+    measuring_rows: bool,
     predicted: Option<Prediction>,
     counters: ScrollPatchCounters,
 }
@@ -1177,11 +1177,21 @@ impl Window {
         self.scroll_patch.running = running;
     }
 
-    /// Whether the rows being built are built to be measured, as the overdraw of the list that scrolled is before a frame that moves the
-    /// rows is classified: they are laid out and not painted, and the frame callbacks they ask for are dropped, so a row that wants
-    /// the next frame asked for by it must not note that it did.
-    pub fn is_measuring_overdraw(&self) -> bool {
-        self.scroll_patch.measuring_overdraw
+    /// Whether the rows being built are built to be measured and not painted: the overdraw of the list that scrolled, before a frame
+    /// that moves the rows is classified (its frame callbacks are dropped), and the rows a list's layout measures without keeping
+    /// them to paint (the overdraw, the rows above the first that shows). A row that wants the next frame asked for by it must not
+    /// note that it did.
+    pub fn is_measuring_rows(&self) -> bool {
+        self.scroll_patch.measuring_rows
+    }
+
+    /// Runs `build` with [`Window::is_measuring_rows`] set when `measuring` is, and what it was after.
+    pub(crate) fn while_measuring_rows<R>(&mut self, measuring: bool, build: impl FnOnce(&mut Self) -> R) -> R {
+        let outer = self.scroll_patch.measuring_rows;
+        self.scroll_patch.measuring_rows = outer || measuring;
+        let built = build(self);
+        self.scroll_patch.measuring_rows = outer;
+        built
     }
 
     /// Whether a scroll was noted that no draw has classified yet: the draw that comes may translate what the scroll moved,
@@ -1644,9 +1654,9 @@ impl Window {
         let callbacks_from = self.next_frame_callbacks.borrow().len();
         let saved = self.enter_surroundings_in(prepaint.layout_scope, &prepaint.surroundings);
         self.invalidator.set_phase(DrawPhase::Prepaint);
-        self.scroll_patch.measuring_overdraw = true;
-        state.measure_overdraw(height, &padding, content_width, &mut *render_item.borrow_mut(), self, cx);
-        self.scroll_patch.measuring_overdraw = false;
+        self.while_measuring_rows(true, |window| {
+            state.measure_overdraw(height, &padding, content_width, &mut *render_item.borrow_mut(), window, cx)
+        });
         self.leave_surroundings(saved);
         let callbacks = callbacks_from..self.next_frame_callbacks.borrow().len();
         self.forget_frame_callbacks(&[callbacks]);

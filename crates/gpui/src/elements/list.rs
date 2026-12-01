@@ -1276,7 +1276,9 @@ impl StateInner {
             return declared;
         }
         self.measure_counters.by_layout += 1;
-        render_item(ix, window, cx).layout_as_root_unsnapped(available_item_space, window, cx)
+        window.while_measuring_rows(true, |window| {
+            render_item(ix, window, cx).layout_as_root_unsnapped(available_item_space, window, cx)
+        })
     }
 
     /// Counts a row that shows and was laid out to be painted, and checks it against what the owner
@@ -1456,8 +1458,13 @@ impl StateInner {
 
             // If we're within the visible area or the height wasn't cached, render and measure the item's element
             if visible_height < available_height || size.is_none() {
-                let mut element = render_item(item_index, window, cx);
-                let element_size = element.layout_as_root_unsnapped(available_item_space, window, cx);
+                // A row at or past the end of the viewport is built to be measured and dropped.
+                let measured_only = visible_height >= available_height;
+                let (mut element, element_size) = window.while_measuring_rows(measured_only, |window| {
+                    let mut element = render_item(item_index, window, cx);
+                    let element_size = element.layout_as_root_unsnapped(available_item_space, window, cx);
+                    (element, element_size)
+                });
                 size = Some(element_size);
                 self.note_laid_out(item_index, available_width, element_size, item.size().is_none());
 
