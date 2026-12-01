@@ -2996,45 +2996,47 @@ pub(crate) struct Pipelines {
     polychrome_sprites: metal::RenderPipelineState,
 }
 
-impl Pipelines {
-    fn new(device: &metal::DeviceRef, library: &metal::LibraryRef) -> Self {
-        let pipeline = |label, vertex, fragment| {
-            build_pipeline_state(
-                device,
-                library,
-                label,
-                vertex,
-                fragment,
-                MTLPixelFormat::BGRA8Unorm,
-                metal::MTLBlendFactor::OneMinusSourceAlpha,
-            )
-        };
-        Self {
-            quads: pipeline("quads", "quad_vertex", "quad_fragment"),
-            plain_quads: pipeline("plain_quads", "quad_vertex", "plain_quad_fragment"),
-            monochrome_sprites: pipeline(
-                "monochrome_sprites",
-                "monochrome_sprite_vertex",
-                "monochrome_sprite_fragment",
-            ),
-            polychrome_sprites: pipeline(
-                "polychrome_sprites",
-                "polychrome_sprite_vertex",
-                "polychrome_sprite_fragment",
-            ),
-        }
-    }
-}
-
 /// The pass that resamples an effect group's texture.
 pub(crate) struct EffectPipelines {
     resample: metal::RenderPipelineState,
 }
 
-impl EffectPipelines {
-    fn new(device: &metal::DeviceRef, library: &metal::LibraryRef) -> Self {
-        Self {
-            resample: build_effect_pipeline_state(
+/// Builds the pipelines every window needs, each on a thread of its own: the driver compiles a
+/// pipeline state on the thread that asks, so building them in series is the sum of their times
+/// and building them together is the longest one. A build that fails panics with its own message,
+/// on the calling thread.
+pub(crate) fn build_eager_pipelines(
+    device: &metal::DeviceRef,
+    library: &metal::LibraryRef,
+) -> (Pipelines, EffectPipelines) {
+    std::thread::scope(|scope| {
+        let primitive = |label, vertex, fragment| {
+            scope.spawn(move || {
+                build_pipeline_state(
+                    device,
+                    library,
+                    label,
+                    vertex,
+                    fragment,
+                    MTLPixelFormat::BGRA8Unorm,
+                    metal::MTLBlendFactor::OneMinusSourceAlpha,
+                )
+            })
+        };
+        let quads = primitive("quads", "quad_vertex", "quad_fragment");
+        let plain_quads = primitive("plain_quads", "quad_vertex", "plain_quad_fragment");
+        let monochrome_sprites = primitive(
+            "monochrome_sprites",
+            "monochrome_sprite_vertex",
+            "monochrome_sprite_fragment",
+        );
+        let polychrome_sprites = primitive(
+            "polychrome_sprites",
+            "polychrome_sprite_vertex",
+            "polychrome_sprite_fragment",
+        );
+        let resample = scope.spawn(|| {
+            build_effect_pipeline_state(
                 device,
                 library,
                 "effect_resample",
@@ -3042,9 +3044,26 @@ impl EffectPipelines {
                 "resample_fragment",
                 MTLPixelFormat::BGRA8Unorm,
                 Blend::Overwrite,
-            ),
-        }
-    }
+            )
+        });
+        (
+            Pipelines {
+                quads: join_build(quads),
+                plain_quads: join_build(plain_quads),
+                monochrome_sprites: join_build(monochrome_sprites),
+                polychrome_sprites: join_build(polychrome_sprites),
+            },
+            EffectPipelines {
+                resample: join_build(resample),
+            },
+        )
+    })
+}
+
+fn join_build<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
+    handle
+        .join()
+        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
 }
 
 /// The pipelines that a window draws with only when it has paths, shadows, underlines, surfaces
@@ -3088,19 +3107,49 @@ impl DeferredPipelines {
         }
     }
 
-    /// Builds every pipeline that is not built yet, in the order a window is likely to need them.
+    /// Builds every pipeline that is not built yet, all at once on scoped threads: a slot that is
+    /// being built by a frame is waited for, not built again (each slot is a `OnceLock`).
     pub(crate) fn prewarm(&self) {
-        self.shadows();
-        self.underlines();
-        self.path_sprites();
-        self.paths_rasterization();
-        self.surfaces();
-        self.composite();
-        self.mask_combine();
-        self.filter_color();
-        self.blur();
-        self.drop_shadow();
-        self.composite_backdrop();
+        std::thread::scope(|scope| {
+            let builds = [
+                scope.spawn(|| {
+                    self.shadows();
+                }),
+                scope.spawn(|| {
+                    self.underlines();
+                }),
+                scope.spawn(|| {
+                    self.path_sprites();
+                }),
+                scope.spawn(|| {
+                    self.paths_rasterization();
+                }),
+                scope.spawn(|| {
+                    self.surfaces();
+                }),
+                scope.spawn(|| {
+                    self.composite();
+                }),
+                scope.spawn(|| {
+                    self.mask_combine();
+                }),
+                scope.spawn(|| {
+                    self.filter_color();
+                }),
+                scope.spawn(|| {
+                    self.blur();
+                }),
+                scope.spawn(|| {
+                    self.drop_shadow();
+                }),
+                scope.spawn(|| {
+                    self.composite_backdrop();
+                }),
+            ];
+            for build in builds {
+                join_build(build);
+            }
+        });
     }
 
     pub(crate) fn paths_rasterization(&self) -> &metal::RenderPipelineState {

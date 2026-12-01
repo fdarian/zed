@@ -1,6 +1,6 @@
 use super::{
     DeferredPipelines, EffectPipelines, PATH_SAMPLE_COUNT, PathIntermediate, Pipelines,
-    make_path_intermediate,
+    build_eager_pipelines, make_path_intermediate,
 };
 use crate::metal_atlas::MetalAtlas;
 use core_video::metal_texture_cache::CVMetalTextureCache;
@@ -90,8 +90,7 @@ impl DeviceState {
             },
         );
 
-        let pipelines = Pipelines::new(&device, &library);
-        let effect_pipelines = EffectPipelines::new(&device, &library);
+        let (pipelines, effect_pipelines) = build_eager_pipelines(&device, &library);
         let deferred_pipelines = Arc::new(DeferredPipelines::new(device.clone(), library));
 
         let command_queue = device.new_command_queue();
