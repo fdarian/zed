@@ -615,6 +615,9 @@ struct OpenList {
     div: bool,
     /// Something that scrolls or paints in its own right opened inside it.
     nested: bool,
+    /// An element that is not in a root pushed a content mask inside it, which a translate cannot move: see
+    /// [`Window::scroll_patch_note_clip`].
+    clipped: bool,
     /// The children of a scroller that culling left out.
     culled: Vec<div::Culled>,
     /// The hitboxes of the children that are lifted and are not roots.
@@ -1255,7 +1258,7 @@ impl Window {
             Some(open) if open.id == id => frame.runs.truncate(open.start),
             _ => {
                 frame.mark_nested();
-                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, culled: Vec::new(), lifted_hitboxes: Vec::new() })
+                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, clipped: false, culled: Vec::new(), lifted_hitboxes: Vec::new() })
             }
         }
     }
@@ -1318,7 +1321,7 @@ impl Window {
     pub(crate) fn scroll_patch_begin_entering(&mut self, div: ScrollerId) {
         let frame = &mut self.next_frame.scroll;
         let start = frame.runs.len();
-        frame.open.push(OpenList { id: div, start, div: true, nested: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
+        frame.open.push(OpenList { id: div, start, div: true, nested: false, clipped: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
     }
 
     /// The runs of the children the scratch frame prepainted for a `div` scroller.

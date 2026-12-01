@@ -240,11 +240,16 @@ impl Window {
         };
         let frame = &mut self.next_frame.scroll;
         match frame.open.last() {
-            Some(open) if open.id == id => frame.runs.truncate(open.start),
+            Some(open) if open.id == id => {
+                frame.runs.truncate(open.start);
+                if let Some(open) = frame.open.last_mut() {
+                    open.clipped = false;
+                }
+            }
             _ => {
                 frame.mark_nested();
                 let start = frame.runs.len();
-                frame.open.push(OpenList { id, start, div: true, nested: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
+                frame.open.push(OpenList { id, start, div: true, nested: false, clipped: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
             }
         }
         Some(mark)
@@ -272,7 +277,7 @@ impl Window {
             .filter(|id| !held.contains(id))
             .collect();
         let frame = &mut self.next_frame.scroll;
-        let blocked = if open.nested {
+        let blocked = if open.nested || open.clipped {
             Some(ScrollPatchCause::Nested)
         } else if div.reorders || stickies != mark.stickies || escapes != mark.escapes {
             Some(ScrollPatchCause::Layered)
@@ -302,6 +307,20 @@ impl Window {
             blocked,
             stale: false,
         });
+    }
+
+    /// An element pushed a content mask in prepaint. Under a scroller that is a `div`, outside every root, it clips what the
+    /// scroller does not move: a quad or a root under it was recorded under the mask the clip of the scroller leaves, which is
+    /// the clip of the scroller when the nested one covers all of it, and a translate would draw it past the edge of the
+    /// nested one where a frame built whole cuts it. What a root records does not count: it is replayed under the mask around it.
+    #[inline]
+    pub(crate) fn scroll_patch_note_clip(&mut self) {
+        if self.next_frame.scroll.open.is_empty() || self.is_recording_any_relocation() || self.is_culling() {
+            return;
+        }
+        if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
+            open.clipped = true;
+        }
     }
 
     /// The scroller begins to paint its children, which its frame (left by prepaint) holds the operations of.

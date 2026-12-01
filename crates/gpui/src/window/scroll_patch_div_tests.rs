@@ -75,6 +75,8 @@ struct Page {
     hitboxes: bool,
     /// Another scroller in the content.
     nested: bool,
+    /// The box that holds the roots is inside a box of this height that clips it and is not a root, with a box after it.
+    wrapper: Option<f32>,
     /// A scroller in each root, which a script moves (`inner`).
     row_scroller: bool,
     inner: ScrollHandle,
@@ -243,7 +245,12 @@ impl Render for Page {
             if self.spacer_paints {
                 spacer = spacer.bg(crate::hsla(0.9, 0.2, 0.2, 1.));
             }
-            scroller.child(spacer.children(rows))
+            match self.wrapper {
+                Some(height) => scroller
+                    .child(div().id("wrapper").w_full().h(px(height)).flex_none().overflow_hidden().child(spacer.flex_none().children(rows)))
+                    .child(div().id("tail").w_full().h(px(300.)).bg(crate::black())),
+                None => scroller.child(spacer.children(rows)),
+            }
         } else {
             scroller.children(rows)
         };
@@ -489,6 +496,7 @@ impl Page {
             dividers: false,
             hitboxes: true,
             nested: false,
+            wrapper: None,
             row_scroller: false,
             inner: ScrollHandle::new(),
             row_context: false,
@@ -657,7 +665,7 @@ fn what_the_scroller_paints_that_no_root_holds_and_is_not_under_its_clip_is_unro
     page.layer = Layer::Clipped;
     let fixture = Fixture::open(cx, page);
     fixture.scroll(cx, 10., 12., 5.);
-    only(&fixture.counters(cx), ScrollPatchReason::NotRelocatable, &[ScrollPatchCause::Unrooted]);
+    only(&fixture.counters(cx), ScrollPatchReason::NotRelocatable, &[ScrollPatchCause::Unrooted, ScrollPatchCause::Nested]);
 }
 
 #[gpui::test]
@@ -742,6 +750,30 @@ fn a_scroller_inside_the_scroller_is_nested(cx: &mut TestAppContext) {
     let counters = fixture.counters(cx);
     assert_eq!((counters.frames, counters.eligible, counters.reasons(ScrollPatchReason::NotRelocatable)), (1, 0, 1), "{counters:?}");
     assert_eq!(counters.held_cause(ScrollPatchCause::Nested), 1, "{counters:?}");
+}
+
+#[gpui::test]
+fn a_clip_around_the_roots_that_is_not_a_root_holds_the_translate(cx: &mut TestAppContext) {
+    // The box that holds the roots is clipped by a box of 150 px, which covers the whole clip of the scroller when the roots are
+    // recorded: what is painted under it has the clip of the scroller for its mask, and a translate would draw it past the edge of
+    // the box that cuts it, which is inside the clip once the content has moved by more than 50.
+    let wheels = [10., 10., 10., 10., 10., 10., 10., 10., 10., -10., -20.];
+    let variants: [(&str, fn(&mut Page)); 2] =
+        [("roots", |_| {}), ("roots and a box behind them", |page| page.spacer_paints = true)];
+    for (what, vary) in variants {
+        let page = || {
+            let mut page = Page::standard();
+            page.wrapper = Some(150.);
+            vary(&mut page);
+            page
+        };
+        let (translated, counters) = after_wheels(cx, page(), true, &wheels);
+        let (built, off) = after_wheels(cx, page(), false, &wheels);
+        assert_eq!(off.frames, 0, "{off:?}");
+        assert_eq!(counters.patched, 0, "{what}: {counters:?}");
+        assert_eq!(counters.held_cause(ScrollPatchCause::Nested), wheels.len() as u64, "{what}: {counters:?}");
+        assert_the_same(&translated, &built, &counters, what);
+    }
 }
 
 #[gpui::test]
