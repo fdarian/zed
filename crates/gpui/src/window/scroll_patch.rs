@@ -1102,6 +1102,7 @@ impl ScrollEntered {
 
 pub(crate) type ScrollPatchSettled = Rc<dyn Fn(&mut Window, &mut App, crate::ScrollKey)>;
 pub(crate) type ScrollPatchRegistries = Rc<dyn Fn(&Window) -> String>;
+pub(crate) type ScrollPatchRunning = Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>;
 
 #[derive(Default)]
 pub(crate) struct ScrollPatchWindow {
@@ -1114,6 +1115,7 @@ pub(crate) struct ScrollPatchWindow {
     ticked: bool,
     gate: Option<ScrollPatchGate>,
     removals: Option<ScrollPatchRemovals>,
+    running: Option<ScrollPatchRunning>,
     predicted: Option<Prediction>,
     counters: ScrollPatchCounters,
 }
@@ -1162,6 +1164,15 @@ impl Window {
     /// only when the gate said `Edited`.
     pub fn set_scroll_patch_removals(&mut self, removals: Option<Rc<dyn Fn(&Window, &App, Option<crate::ScrollKey>) -> Option<ScrollRemovals>>>) {
         self.scroll_patch.removals = removals;
+    }
+
+    /// Lets the owner of the window name the retained roots that hold something running that only paints (a colour
+    /// transition), which its gate does not hold the frame for ([`ScrollPatchReason::Clock`]). A row of the list that
+    /// scrolled that is among them is built again at its new place, at the instant of the draw, instead of moved from its
+    /// recording, which is of the paint before; a frame that moves the content of a `div` is held by any of them, since
+    /// the roots of a `div` are not built again by a translate. Asked once per classified frame, after the gate.
+    pub fn set_scroll_patch_running(&mut self, running: Option<Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>>) {
+        self.scroll_patch.running = running;
     }
 
     /// Whether a scroll was noted that no draw has classified yet: the draw that comes may translate what the scroll moved,
@@ -1695,11 +1706,17 @@ impl Window {
         // A row that leaves is taken out of the frame and not put anywhere, when the list says where its rows are.
         let removes = list.entry.is_some();
         // A row that stays and cannot be put at its place is built there, when the list says how.
-        let rebuilds: Vec<usize> = match list.entry.as_ref().is_some_and(|entry| entry.paint.is_some()) {
+        let builds = list.entry.as_ref().is_some_and(|entry| entry.paint.is_some());
+        // A row that holds something running that only paints has the paint of the instant it was recorded at, which a
+        // move would show at the new place: it is built there at the instant of this draw.
+        let running = self.scroll_patch.running.as_ref().map(|running| running(self, cx)).unwrap_or_default();
+        let runs_here = |run: &ScrollRun| run.id.last().is_some_and(|id| running.contains(id));
+        let rebuilds: Vec<usize> = match builds {
             true => places
                 .iter()
                 .filter(|(run, _, place)| {
-                    needed.rows.contains(&run.row) && matches!(place, Err(ScrollMiss::Region(_) | ScrollMiss::Clip))
+                    needed.rows.contains(&run.row)
+                        && (matches!(place, Err(ScrollMiss::Region(_) | ScrollMiss::Clip)) || runs_here(run))
                 })
                 .map(|(run, _, _)| run.row)
                 .collect(),
@@ -1736,7 +1753,7 @@ impl Window {
             Some(Reason::Thumb) => held.reason(Reason::Thumb),
             _ => {}
         }
-        if gate == Some(Reason::Clock) || self.scroll_patch.ticked {
+        if gate == Some(Reason::Clock) || self.scroll_patch.ticked || (!builds && places.iter().any(|(run, ..)| runs_here(run))) {
             held.reason(Reason::Clock);
         }
         if places.len() != list.rows.len() {

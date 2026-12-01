@@ -440,6 +440,45 @@ fn rows_recorded_with_no_overscan_are_built_again_where_they_are(cx: &mut TestAp
 }
 
 #[gpui::test]
+fn a_row_the_owner_says_runs_is_built_again_where_it_is_put_and_the_others_are_moved(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, Some(100.), false);
+    fixture.with_window(cx, |window| {
+        window.set_scroll_patch_running(Some(Rc::new(|_, _| vec![crate::ElementId::from(("row", 1usize))])));
+    });
+    fixture.scroll(cx, 10., 10., 5.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.eligible, counters.patched, counters.mispredicted), (1, 1, 1, 0), "{counters:?}");
+    assert_eq!((counters.rows_rebuilt, counters.rows_built, counters.rows_removed), (1, 1, 0), "{counters:?}");
+    for reason in ScrollPatchReason::ALL {
+        assert_eq!(counters.reasons(reason), 0, "{reason:?}: {counters:?}");
+    }
+}
+
+#[gpui::test]
+fn a_row_the_owner_says_runs_is_built_again_in_each_of_many_steps(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, Some(100.), false);
+    fixture.with_window(cx, |window| {
+        window.set_scroll_patch_running(Some(Rc::new(|_, _| vec![crate::ElementId::from(("row", 1usize)), crate::ElementId::from(("row", 2usize))])));
+    });
+    for _ in 0..6 {
+        fixture.scroll(cx, 10., 10., 2.);
+    }
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (6, 6, 0), "{counters:?}");
+    assert!(counters.rows_rebuilt >= 6, "{counters:?}");
+    assert_eq!(counters.apply_declines(ScrollApplyDecline::Splice), 0, "{counters:?}");
+}
+
+#[gpui::test]
+fn no_row_is_built_again_when_the_owner_names_none(cx: &mut TestAppContext) {
+    let fixture = Fixture::new(cx, Some(100.), false);
+    fixture.with_window(cx, |window| window.set_scroll_patch_running(Some(Rc::new(|_, _| Vec::new()))));
+    fixture.scroll(cx, 10., 10., 5.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.patched, counters.rows_rebuilt, counters.mispredicted), (1, 0, 0), "{counters:?}");
+}
+
+#[gpui::test]
 fn rows_moved_down_are_built_again_where_they_are(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx, Some(0.), false);
     fixture.scroll(cx, 10., 10., 40.);

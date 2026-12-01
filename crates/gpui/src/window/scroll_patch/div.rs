@@ -518,7 +518,9 @@ impl Window {
             Some(Reason::Thumb) => held.reason(Reason::Thumb),
             _ => {}
         }
-        if gate == Some(Reason::Clock) || self.scroll_patch.ticked {
+        // The roots of a `div` are moved from their recordings, which are of the paint before what runs in a row.
+        let runs_in_rows = self.scroll_patch.running.as_ref().is_some_and(|running| !running(self, cx).is_empty());
+        if gate == Some(Reason::Clock) || self.scroll_patch.ticked || runs_in_rows {
             held.reason(Reason::Clock);
         }
         let thumbs = self.plan_thumbs(&mut held);
