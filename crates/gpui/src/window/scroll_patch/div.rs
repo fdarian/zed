@@ -271,6 +271,11 @@ impl Window {
         }
     }
 
+    /// Whether the scroller being built is a `div`, whose roots take their reach.
+    pub(crate) fn scroll_patch_in_div(&self) -> bool {
+        self.next_frame.scroll.div_of_open().is_some()
+    }
+
     /// What culling is about to test, if a scroller that is a `div` is open: the clip it compares with.
     pub(crate) fn scroll_patch_begin_cull(&mut self, mask: Bounds<Pixels>) -> bool {
         let tracing = self.next_frame.scroll.div_of_open().is_some();
@@ -459,6 +464,10 @@ impl Window {
                         state.would_place(total, &run.ambient, run.exact_clips, reach)
                     })
                     .unwrap_or(Err(ScrollMiss::Unrecorded));
+                let place = match place {
+                    Err(ScrollMiss::Region(_)) if self.is_hidden_past_region(run, total, shift) => Ok(()),
+                    place => place,
+                };
                 (run, total, place)
             })
             .collect();
@@ -545,6 +554,33 @@ impl Window {
                 leaving,
             }),
         }
+    }
+
+    /// Whether a root of a `div` that the region of its recording does not cover at `total` may be put there all the
+    /// same: it is clipped away where it is and where it goes, and so is everything that its recording left out (what
+    /// culling and the glyph skips of the region omitted), which lies within the reach of the root. A build of the
+    /// frame does not cull such a root either (its owner's outset reaches the overscan of the scroller), it paints it
+    /// clipped away, so its operations and hitboxes are what the translate leaves. Not when the reach is not known.
+    fn is_hidden_past_region(&self, run: &ScrollRun, total: Point<Pixels>, shift: Point<Pixels>) -> bool {
+        let Some(reach) = run.reach else {
+            return false;
+        };
+        let moved = Bounds::new(reach.origin + shift, reach.size);
+        let apart = |mask: Bounds<Pixels>| {
+            let mask = if mask.is_empty() { mask } else { mask.dilate(px(1.)) };
+            reach_is_apart_from_mask(mask, reach) && reach_is_apart_from_mask(mask, moved)
+        };
+        if !apart(run.ambient.bounds) || !apart(run.paint_mask.bounds) {
+            return false;
+        }
+        let Some(source) = self.peek_element_state(&run.id, |state: &RetainedState| {
+            state.clips_fit_past_region(total, &run.ambient).then(|| state.scroll_source()).flatten()
+        }).flatten() else {
+            return false;
+        };
+        let clip = self.replay_clip(&run.paint_mask);
+        let (before, after) = (run.delta.scale(self.scale_factor), total.scale(self.scale_factor));
+        run.is_clipped_away_at(&source, before, &clip) && run.is_clipped_away_at(&source, after, &clip)
     }
 
     /// Where the owner of each bar of the frame shown puts its thumb at the new position, or what stops it.

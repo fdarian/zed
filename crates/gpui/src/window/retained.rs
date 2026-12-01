@@ -1556,9 +1556,17 @@ impl RelocationInfo {
         if !self.covers_mask(delta, ambient) {
             return Err(RelocationMiss::Region);
         }
+        if !self.clips_fit(delta, ambient) {
+            return Err(RelocationMiss::Clip);
+        }
+        Ok(())
+    }
+
+    /// Whether no rounded clip is cut by `ambient`, or cut differently than painting under `ambient` at the place it was
+    /// recorded cut it, for the subtree put `delta` away.
+    pub(crate) fn clips_fit(&self, delta: Point<Pixels>, ambient: &ContentMask<Pixels>) -> bool {
         let ambient = ContentMask::from_bounds(ambient.bounds);
-        let clips_fit = self
-            .rounded
+        self.rounded
             .iter()
             .all(|mask| mask.translated(delta).intersection_is_exact(&ambient))
             && self.decisions.iter().all(|decision| {
@@ -1567,11 +1575,7 @@ impl RelocationInfo {
                     outer = outer.intersect(&ambient);
                 }
                 decision.mask.translated(delta).intersection_is_exact(&outer) == decision.exact
-            });
-        if !clips_fit {
-            return Err(RelocationMiss::Clip);
-        }
-        Ok(())
+            })
     }
 }
 

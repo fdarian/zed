@@ -140,6 +140,17 @@ impl RetainedState {
     }
 }
 
+impl RetainedState {
+    /// Whether the clips of the recording fit `delta` away under `ambient`, which [`Self::would_place`] does not say
+    /// of a recording whose region misses the mask there. Only meaningful when the recording is one that can be moved.
+    pub(crate) fn clips_fit_past_region(&self, delta: Point<Pixels>, ambient: &ContentMask<Pixels>) -> bool {
+        self.recorded
+            .as_ref()
+            .and_then(|recorded| recorded.relocation.as_ref())
+            .is_some_and(|relocation| relocation.info.clips_fit(delta, ambient))
+    }
+}
+
 /// Why a recording would not be put elsewhere by a scroll.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ScrollMiss {

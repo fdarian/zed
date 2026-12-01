@@ -694,12 +694,22 @@ fn a_frame_after_a_scroll_is_drawn_as_it_is_without_the_classifier(cx: &mut Test
 /// The frame shown as text: the scene with its draw orders and every hitbox by value, and the
 /// hit test at the pointer.
 pub(super) fn shown(window: &mut Window) -> String {
+    shown_with(window, false)
+}
+
+/// [`shown`] with only the hitboxes that the pointer can be on, as the retention verifier compares: a hitbox that its content
+/// mask cuts away entirely is where a build and a translate may hold different masks.
+pub(super) fn shown_reachable(window: &mut Window) -> String {
+    shown_with(window, true)
+}
+
+fn shown_with(window: &mut Window, reachable_only: bool) -> String {
     use std::fmt::Write as _;
 
     let frame = &window.rendered_frame;
     let mut out = frame.scene.describe_primitives();
     out.push_str(&frame.scene.describe_operations(0..frame.scene.len(), false));
-    for hitbox in &frame.hitboxes {
+    for hitbox in frame.hitboxes.iter().filter(|hitbox| !reachable_only || hitbox.is_reachable()) {
         writeln!(out, "hitbox {}", hitbox.describe()).ok();
     }
     let pointer = window.mouse_position();

@@ -763,8 +763,8 @@ impl Element for Retained {
         window.layout_scope = outer_scope;
         if let Some(hitboxes_start) = scroll_run {
             // Where a scroll puts the root is judged against the rounded corners of what holds it
-            // from here: see `ScrollRun::reach`.
-            let reach = window.content_mask().is_rounded().then(|| {
+            // from here, and a root of a `div` against the clip: see `ScrollRun::reach`.
+            let reach = (window.content_mask().is_rounded() || window.scroll_patch_in_div()).then(|| {
                 let root = self.root(global_id, window);
                 window.painted_reach(root, bounds, self.cull_outset)
             });

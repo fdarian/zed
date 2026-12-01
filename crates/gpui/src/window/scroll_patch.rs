@@ -461,9 +461,10 @@ pub(super) struct ScrollRun {
     /// The content mask around the root in prepaint, and whether an exact clip cut it.
     ambient: ContentMask<Pixels>,
     exact_clips: bool,
-    /// Where the root paints, for a root under a rounded `ambient`, and `None` when that is not
-    /// known or `ambient` is not rounded: a scroll puts the root where it is not clear of the
-    /// corners of `ambient` only if it is built.
+    /// Where the root paints (see [`Window::painted_reach`]), for a root of a `div` and for a root under a rounded
+    /// `ambient`, and `None` when that is not known or neither is the case. A scroll puts a root under a rounded
+    /// `ambient` where it is not clear of the corners only if it is built; a root of a `div` that a Region miss
+    /// would leave is put anyway only where this reach is clipped away.
     reach: Option<Bounds<Pixels>>,
     /// The content mask around the root in paint, which cuts its operations: the list's clip is in
     /// it and not in `ambient`.
@@ -474,18 +475,19 @@ pub(super) struct ScrollRun {
     hook: Option<ReplayHook>,
     /// Where the recording paints, worked out the first time a scroll moves the root and kept for as long as the
     /// recording is the same one.
-    recorded_reach: Option<(Rc<[PaintOperation]>, RecordedReach)>,
+    recorded_reach: RefCell<Option<(Rc<[PaintOperation]>, RecordedReach)>>,
 }
 
 impl ScrollRun {
     /// Whether the root is clipped away at `delta` from its recording, and so were it where it is put: every operation
     /// of it that the frame holds is then too, and a move to `delta` writes the same.
-    fn is_clipped_away_at(&mut self, source: &ScrollSource, delta: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
-        let reach = match &self.recorded_reach {
+    fn is_clipped_away_at(&self, source: &ScrollSource, delta: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
+        let mut cached = self.recorded_reach.borrow_mut();
+        let reach = match &*cached {
             Some((operations, reach)) if Rc::ptr_eq(operations, &source.operations) => *reach,
             _ => {
                 let reach = RecordedReach::of(&source.operations);
-                self.recorded_reach = Some((source.operations.clone(), reach));
+                *cached = Some((source.operations.clone(), reach));
                 reach
             }
         };
@@ -1400,7 +1402,7 @@ impl Window {
             reach,
             replayed,
             hook,
-            recorded_reach: None,
+            recorded_reach: RefCell::new(None),
         });
     }
 
