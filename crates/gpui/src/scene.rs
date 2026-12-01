@@ -1620,6 +1620,12 @@ impl Scene {
             && none(&self.groups, orders, |item| item.order)
     }
 
+    /// Whether `orders` holds a path: [`Scene::batches_in`] yields a [`PrimitiveBatch::Paths`]
+    /// exactly when it does. A binary search, not a walk of the batches.
+    pub fn has_paths_in(&self, orders: OrderRange) -> bool {
+        !within(&self.paths, orders, |item| item.order).1.is_empty()
+    }
+
     /// How many primitives and groups have an order in `orders`.
     pub fn len_in(&self, orders: OrderRange) -> usize {
         self.batches_in(orders)

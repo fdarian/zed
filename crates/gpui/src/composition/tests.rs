@@ -442,6 +442,41 @@ mod scene {
         assert!(!scene.is_empty_in(OrderRange { after: first, through: last }));
         assert!(scene.is_empty_in(OrderRange { after: last, through: DrawOrder::MAX }));
     }
+
+    #[test]
+    fn a_range_has_paths_when_the_batches_in_it_have_a_batch_of_paths() {
+        let mut scene = scene(true);
+        scene.insert_quad(quad(0., 0., 10., 10.));
+        let mut path = crate::Path::new(point(px(0.), px(0.)));
+        path.line_to(point(px(30.), px(0.)));
+        path.line_to(point(px(0.), px(30.)));
+        let mut path = path.scale(1.);
+        path.color = blue().into();
+        path.content_mask = open_mask();
+        scene.insert_primitive(path);
+        scene.insert_quad(quad(0., 0., 10., 10.));
+        scene.finish();
+        let path_order = scene.paths[0].order;
+        let quad_orders: Vec<_> = scene.quads.iter().map(|quad| quad.order).collect();
+
+        let ranges = [
+            OrderRange::ALL,
+            OrderRange { after: quad_orders[0], through: quad_orders[1] },
+            OrderRange { after: path_order - 1, through: path_order },
+            OrderRange { after: path_order, through: DrawOrder::MAX },
+            OrderRange { after: 0, through: quad_orders[0] },
+        ];
+        for range in ranges {
+            let batches_have_paths = scene
+                .batches_in(range)
+                .any(|batch| matches!(batch, PrimitiveBatch::Paths(_)));
+            assert_eq!(scene.has_paths_in(range), batches_have_paths, "{range:?}");
+        }
+        assert!(scene.has_paths_in(OrderRange::ALL));
+        assert!(scene.has_paths_in(OrderRange { after: path_order - 1, through: path_order }));
+        assert!(!scene.has_paths_in(OrderRange { after: path_order, through: DrawOrder::MAX }));
+        assert!(!scene.has_paths_in(OrderRange { after: 0, through: quad_orders[0] }));
+    }
 }
 
 mod window {

@@ -384,17 +384,18 @@ impl MetalRenderer {
     }
 
     /// Makes the path intermediate for a frame of `orders` that draws a path. It is made before
-    /// the frame is encoded, so that the batch of paths finds it.
+    /// the frame is encoded, so that the batch of paths finds it. One that exists is kept at the
+    /// window's size by [`Self::update_path_intermediate_textures`], which every draw calls first.
     fn prepare_path_intermediate(
         &self,
         scene: &Scene,
         orders: OrderRange,
         size: Size<DevicePixels>,
     ) {
-        let draws_paths = scene
-            .batches_in(orders)
-            .any(|batch| matches!(batch, PrimitiveBatch::Paths(_)));
-        if draws_paths {
+        if self.shared.path_intermediate_exists() {
+            return;
+        }
+        if scene.has_paths_in(orders) {
             self.shared.ensure_path_intermediate(size);
         }
     }
@@ -548,7 +549,6 @@ impl MetalRenderer {
             command_buffer.present_drawable(drawable);
             command_buffer.commit();
         }
-        self.shared.prewarm_after_first_present();
         if let Some((encoders, drawable_time, encode_time, presenting)) = encoded {
             eprintln!(
                 "[gpuix-render] encoders={} drawable_ms={:.3} encode_ms={:.3} present_ms={:.3} pool_mb={:.1}",
@@ -3003,39 +3003,46 @@ pub(crate) struct EffectPipelines {
 
 /// Builds the pipelines every window needs, each on a thread of its own: the driver compiles a
 /// pipeline state on the thread that asks, so building them in series is the sum of their times
-/// and building them together is the longest one. A build that fails panics with its own message,
-/// on the calling thread.
+/// and building them together is the longest one. A build that fails panics with a message that
+/// names its pipeline, on the calling thread.
 pub(crate) fn build_eager_pipelines(
     device: &metal::DeviceRef,
     library: &metal::LibraryRef,
 ) -> (Pipelines, EffectPipelines) {
+    let primitive = |label, vertex, fragment| {
+        build_pipeline_state(
+            device,
+            library,
+            label,
+            vertex,
+            fragment,
+            MTLPixelFormat::BGRA8Unorm,
+            metal::MTLBlendFactor::OneMinusSourceAlpha,
+        )
+    };
+    let primitive = &primitive;
     std::thread::scope(|scope| {
-        let primitive = |label, vertex, fragment| {
-            scope.spawn(move || {
-                build_pipeline_state(
-                    device,
-                    library,
-                    label,
-                    vertex,
-                    fragment,
-                    MTLPixelFormat::BGRA8Unorm,
-                    metal::MTLBlendFactor::OneMinusSourceAlpha,
-                )
-            })
-        };
-        let quads = primitive("quads", "quad_vertex", "quad_fragment");
-        let plain_quads = primitive("plain_quads", "quad_vertex", "plain_quad_fragment");
-        let monochrome_sprites = primitive(
-            "monochrome_sprites",
-            "monochrome_sprite_vertex",
-            "monochrome_sprite_fragment",
-        );
-        let polychrome_sprites = primitive(
-            "polychrome_sprites",
-            "polychrome_sprite_vertex",
-            "polychrome_sprite_fragment",
-        );
-        let resample = scope.spawn(|| {
+        let quads = spawn_build(scope, "quads", move || {
+            primitive("quads", "quad_vertex", "quad_fragment")
+        });
+        let plain_quads = spawn_build(scope, "plain_quads", move || {
+            primitive("plain_quads", "quad_vertex", "plain_quad_fragment")
+        });
+        let monochrome_sprites = spawn_build(scope, "monochrome_sprites", move || {
+            primitive(
+                "monochrome_sprites",
+                "monochrome_sprite_vertex",
+                "monochrome_sprite_fragment",
+            )
+        });
+        let polychrome_sprites = spawn_build(scope, "polychrome_sprites", move || {
+            primitive(
+                "polychrome_sprites",
+                "polychrome_sprite_vertex",
+                "polychrome_sprite_fragment",
+            )
+        });
+        let resample = spawn_build(scope, "effect_resample", move || {
             build_effect_pipeline_state(
                 device,
                 library,
@@ -3048,29 +3055,62 @@ pub(crate) fn build_eager_pipelines(
         });
         (
             Pipelines {
-                quads: join_build(quads),
-                plain_quads: join_build(plain_quads),
-                monochrome_sprites: join_build(monochrome_sprites),
-                polychrome_sprites: join_build(polychrome_sprites),
+                quads: quads.finish(),
+                plain_quads: plain_quads.finish(),
+                monochrome_sprites: monochrome_sprites.finish(),
+                polychrome_sprites: polychrome_sprites.finish(),
             },
             EffectPipelines {
-                resample: join_build(resample),
+                resample: resample.finish(),
             },
         )
     })
 }
 
-fn join_build<T>(handle: std::thread::ScopedJoinHandle<'_, T>) -> T {
-    handle
-        .join()
-        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+/// A pipeline build started by [`spawn_build`].
+enum Build<'scope, T> {
+    Thread(std::thread::ScopedJoinHandle<'scope, T>),
+    Done(T),
+}
+
+impl<T> Build<'_, T> {
+    /// The built pipeline; a build that panicked on its thread panics here with its message.
+    fn finish(self) -> T {
+        match self {
+            Build::Thread(handle) => handle
+                .join()
+                .unwrap_or_else(|payload| std::panic::resume_unwind(payload)),
+            Build::Done(built) => built,
+        }
+    }
+}
+
+/// Runs `build` on a thread named after the pipeline. A thread that cannot be made is not a
+/// reason to lose the window: the pipeline is built here instead, which costs the time that the
+/// thread would have saved. `build` is `Copy` so that it is still here to run if the thread
+/// was not made.
+fn spawn_build<'scope, 'env, T: Send + 'scope>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    pipeline: &str,
+    build: impl FnOnce() -> T + Copy + Send + 'scope,
+) -> Build<'scope, T> {
+    match std::thread::Builder::new()
+        .name(format!("gpui-pipeline-{pipeline}"))
+        .spawn_scoped(scope, build)
+    {
+        Ok(handle) => Build::Thread(handle),
+        Err(error) => {
+            log::warn!("could not start a thread to build the {pipeline} pipeline, building it here: {error}");
+            Build::Done(build())
+        }
+    }
 }
 
 /// The pipelines that a window draws with only when it has paths, shadows, underlines, surfaces
 /// or effect groups, built when first asked for: a pipeline state costs the driver memory, and
 /// the window's start the time to build it. [`DeferredPipelines::prewarm`] builds them on a
-/// thread of its own once the window has shown its first frame, so that the first use rarely
-/// waits. A frame that asks for one that is being built waits for it, and nothing is built twice
+/// thread of its own as soon as the device state is made, so that the window and its first frame
+/// are made meanwhile and the first use rarely waits. A frame that asks for one that is being built waits for it, and nothing is built twice
 /// (each slot is a `OnceLock`).
 pub(crate) struct DeferredPipelines {
     device: metal::Device,
@@ -3107,47 +3147,61 @@ impl DeferredPipelines {
         }
     }
 
+    /// Starts [`Self::prewarm`] on a thread of its own, so that the window and its first frame are
+    /// made while the pipelines they may need are built. A thread that cannot be made leaves
+    /// each pipeline to be built by the frame that first needs it.
+    pub(crate) fn start_prewarm(self: &Arc<Self>) {
+        let pipelines = self.clone();
+        let spawned = std::thread::Builder::new()
+            .name("gpui-pipeline-prewarm".into())
+            .spawn(move || pipelines.prewarm());
+        if let Err(error) = spawned {
+            log::warn!("could not start the pipeline prewarm thread: {error}");
+        }
+    }
+
     /// Builds every pipeline that is not built yet, all at once on scoped threads: a slot that is
     /// being built by a frame is waited for, not built again (each slot is a `OnceLock`).
     pub(crate) fn prewarm(&self) {
         std::thread::scope(|scope| {
+            let this = self;
             let builds = [
-                scope.spawn(|| {
-                    self.shadows();
+                spawn_build(scope, "shadows", move || {
+                    this.shadows();
                 }),
-                scope.spawn(|| {
-                    self.underlines();
+                spawn_build(scope, "underlines", move || {
+                    this.underlines();
                 }),
-                scope.spawn(|| {
-                    self.path_sprites();
+                spawn_build(scope, "path_sprites", move || {
+                    this.path_sprites();
                 }),
-                scope.spawn(|| {
-                    self.paths_rasterization();
+                spawn_build(scope, "paths_rasterization", move || {
+                    this.paths_rasterization();
                 }),
-                scope.spawn(|| {
-                    self.surfaces();
+                spawn_build(scope, "surfaces", move || {
+                    this.surfaces();
                 }),
-                scope.spawn(|| {
-                    self.composite();
+                spawn_build(scope, "effect_composite", move || {
+                    this.composite();
                 }),
-                scope.spawn(|| {
-                    self.mask_combine();
+                spawn_build(scope, "effect_mask_combine", move || {
+                    this.mask_combine();
                 }),
-                scope.spawn(|| {
-                    self.filter_color();
+                spawn_build(scope, "effect_filter_color", move || {
+                    this.filter_color();
                 }),
-                scope.spawn(|| {
-                    self.blur();
+                spawn_build(scope, "effect_blur", move || {
+                    this.blur();
                 }),
-                scope.spawn(|| {
-                    self.drop_shadow();
+                spawn_build(scope, "effect_drop_shadow", move || {
+                    this.drop_shadow();
                 }),
-                scope.spawn(|| {
-                    self.composite_backdrop();
+                spawn_build(scope, "effect_composite_backdrop", move || {
+                    this.composite_backdrop();
                 }),
             ];
             for build in builds {
-                join_build(build);
+                build.finish();
             }
         });
     }
@@ -3328,10 +3382,14 @@ fn build_effect_pipeline_state(
 ) -> metal::RenderPipelineState {
     let vertex_fn = library
         .get_function(vertex_fn_name, None)
-        .expect("error locating vertex function");
+        .unwrap_or_else(|error| {
+            panic!("error locating vertex function {vertex_fn_name} for pipeline {label}: {error}")
+        });
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
-        .expect("error locating fragment function");
+        .unwrap_or_else(|error| {
+            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+        });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
     descriptor.set_label(label);
@@ -3356,7 +3414,9 @@ fn build_effect_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+        .unwrap_or_else(|error| {
+            panic!("could not create render pipeline state {label}: {error}")
+        })
 }
 
 /// Mirrors `CompositeParams` in the shaders.
@@ -3725,10 +3785,14 @@ fn build_pipeline_state(
 ) -> metal::RenderPipelineState {
     let vertex_fn = library
         .get_function(vertex_fn_name, None)
-        .expect("error locating vertex function");
+        .unwrap_or_else(|error| {
+            panic!("error locating vertex function {vertex_fn_name} for pipeline {label}: {error}")
+        });
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
-        .expect("error locating fragment function");
+        .unwrap_or_else(|error| {
+            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+        });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
     descriptor.set_label(label);
@@ -3746,7 +3810,9 @@ fn build_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+        .unwrap_or_else(|error| {
+            panic!("could not create render pipeline state {label}: {error}")
+        })
 }
 
 fn build_path_sprite_pipeline_state(
@@ -3760,10 +3826,14 @@ fn build_path_sprite_pipeline_state(
 ) -> metal::RenderPipelineState {
     let vertex_fn = library
         .get_function(vertex_fn_name, None)
-        .expect("error locating vertex function");
+        .unwrap_or_else(|error| {
+            panic!("error locating vertex function {vertex_fn_name} for pipeline {label}: {error}")
+        });
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
-        .expect("error locating fragment function");
+        .unwrap_or_else(|error| {
+            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+        });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
     descriptor.set_label(label);
@@ -3781,7 +3851,9 @@ fn build_path_sprite_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+        .unwrap_or_else(|error| {
+            panic!("could not create render pipeline state {label}: {error}")
+        })
 }
 
 fn build_path_rasterization_pipeline_state(
@@ -3795,10 +3867,14 @@ fn build_path_rasterization_pipeline_state(
 ) -> metal::RenderPipelineState {
     let vertex_fn = library
         .get_function(vertex_fn_name, None)
-        .expect("error locating vertex function");
+        .unwrap_or_else(|error| {
+            panic!("error locating vertex function {vertex_fn_name} for pipeline {label}: {error}")
+        });
     let fragment_fn = library
         .get_function(fragment_fn_name, None)
-        .expect("error locating fragment function");
+        .unwrap_or_else(|error| {
+            panic!("error locating fragment function {fragment_fn_name} for pipeline {label}: {error}")
+        });
 
     let descriptor = metal::RenderPipelineDescriptor::new();
     descriptor.set_label(label);
@@ -3820,7 +3896,9 @@ fn build_path_rasterization_pipeline_state(
 
     device
         .new_render_pipeline_state(&descriptor)
-        .expect("could not create render pipeline state")
+        .unwrap_or_else(|error| {
+            panic!("could not create render pipeline state {label}: {error}")
+        })
 }
 
 /// The primitives of `items` that draw a pixel inside `scissor` (their drawn bounds under the content mask meet it), in
@@ -6886,12 +6964,19 @@ mod tests {
         assert!(renderer.shared.path_intermediate().is_some());
     }
 
-    #[test]
-    fn pipelines_built_on_first_use_draw_what_the_eager_ones_do() {
-        use super::MetalRenderer;
-
-        // Shadows, underlines, paths and an effect group, none of which a fresh renderer has built.
+    /// A shadow, an underline, a path and an effect group: what a window draws with pipelines that
+    /// are built on first use or by the prewarm, not with the eager ones.
+    fn deferred_pipelines_scene() -> Scene {
         let mut scene = groups_scene();
+        let mut halo = shadow(0., CornerRadii::default());
+        halo.bounds = Bounds::new(
+            point(ScaledPixels(28.), ScaledPixels(28.)),
+            size(ScaledPixels(10.), ScaledPixels(10.)),
+        );
+        scene.insert_primitive(halo);
+        let mut line = underline(0, (2., 34., 20., 4.), gpui::TransformationMatrix::unit());
+        line.color = hex(0x00ff00);
+        scene.insert_primitive(line);
         scene.insert_primitive(red_triangle());
         scene.start_group(
             GroupEffect {
@@ -6904,21 +6989,68 @@ mod tests {
         scene.insert_primitive(solid(26., 14., 10., 10., 0x0000ff));
         scene.end_group();
         scene.finish();
+        scene
+    }
 
-        let mut renderer = MetalRenderer::new_headless(Default::default());
+    fn assert_deferred_pipelines_scene_pixels(image: &image::RgbaImage) {
+        assert_color(image, 33, 33, [255, 0, 0]);
+        assert_color(image, 12, 35, [0, 255, 0]);
+        assert_color(image, 10, 26, [255, 0, 0]);
+        assert_color(image, 31, 19, [0, 0, 128]);
+    }
+
+    #[test]
+    fn pipelines_built_on_first_use_and_prewarmed_ones_draw_the_same_pixels() {
+        use super::MetalRenderer;
+
+        let scene = deferred_pipelines_scene();
         let target_size = size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32));
+        // The renderer starts the prewarm when it is made and draws at once, so each pipeline is
+        // built by the prewarm or by this frame, whichever asks first.
+        let mut renderer = MetalRenderer::new_headless(Default::default());
         let first = renderer
             .render_scene_to_image(&scene, target_size)
             .expect("scene should render");
-        // A second renderer on the same device warmed by `prewarm` draws the same pixels.
+        // A second renderer, drawn with after its prewarm has built everything.
         let mut warmed = MetalRenderer::new_headless(Default::default());
         warmed.shared.deferred_pipelines.prewarm();
         let second = warmed
             .render_scene_to_image(&scene, target_size)
             .expect("scene should render");
         assert_eq!(first.as_raw(), second.as_raw());
-        assert_color(&first, 10, 26, [255, 0, 0]);
-        assert_color(&first, 31, 19, [0, 0, 128]);
+        assert_deferred_pipelines_scene_pixels(&first);
+    }
+
+    #[test]
+    fn a_frame_drawn_while_a_prewarm_is_in_flight_draws_the_same_pixels() {
+        use super::MetalRenderer;
+        use std::sync::Barrier;
+
+        let scene = deferred_pipelines_scene();
+        let target_size = size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32));
+        let mut warmed = MetalRenderer::new_headless(Default::default());
+        warmed.shared.deferred_pipelines.prewarm();
+        let expected = warmed
+            .render_scene_to_image(&scene, target_size)
+            .expect("scene should render");
+
+        let mut renderer = MetalRenderer::new_headless(Default::default());
+        let pipelines = renderer.shared.deferred_pipelines.clone();
+        let start = Barrier::new(2);
+        let drawn = std::thread::scope(|scope| {
+            let prewarm = scope.spawn(|| {
+                start.wait();
+                pipelines.prewarm();
+            });
+            start.wait();
+            let drawn = renderer
+                .render_scene_to_image(&scene, target_size)
+                .expect("scene should render");
+            prewarm.join().expect("the prewarm builds every pipeline");
+            drawn
+        });
+        assert_eq!(drawn.as_raw(), expected.as_raw());
+        assert_deferred_pipelines_scene_pixels(&drawn);
     }
 
     /// Run with `cargo test -p gpui_apple --release --features test-support -- --ignored --nocapture

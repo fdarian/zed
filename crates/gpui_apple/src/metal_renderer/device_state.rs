@@ -7,7 +7,7 @@ use core_video::metal_texture_cache::CVMetalTextureCache;
 use gpui::{DevicePixels, Size, point};
 use metal::{CommandQueue, MTLGPUFamily, MTLResourceOptions};
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     ffi::c_void,
     mem,
     sync::Arc,
@@ -35,7 +35,6 @@ pub(crate) struct DeviceState {
     pub(crate) pipelines: Pipelines,
     pub(crate) effect_pipelines: EffectPipelines,
     pub(crate) deferred_pipelines: Arc<DeferredPipelines>,
-    prewarm_started: Cell<bool>,
     pub(crate) unit_vertices: metal::Buffer,
     pub(crate) sprite_atlas: Arc<MetalAtlas>,
     pub(crate) core_video_texture_cache: CVMetalTextureCache,
@@ -91,7 +90,10 @@ impl DeviceState {
         );
 
         let (pipelines, effect_pipelines) = build_eager_pipelines(&device, &library);
+        // One prewarm per device state: the overlays of a window share this one. It runs while
+        // the rest of the state, the window and its first frame are made.
         let deferred_pipelines = Arc::new(DeferredPipelines::new(device.clone(), library));
+        deferred_pipelines.start_prewarm();
 
         let command_queue = device.new_command_queue();
         let sprite_atlas = Arc::new(MetalAtlas::new(device.clone(), is_apple_gpu));
@@ -106,26 +108,10 @@ impl DeviceState {
             pipelines,
             effect_pipelines,
             deferred_pipelines,
-            prewarm_started: Cell::new(false),
             unit_vertices,
             sprite_atlas,
             core_video_texture_cache,
             path_intermediate: RefCell::new(None),
-        }
-    }
-
-    /// Starts building the pipelines that are not built yet on a thread of their own, once: the
-    /// window has just presented its first frame.
-    pub(super) fn prewarm_after_first_present(&self) {
-        if self.prewarm_started.replace(true) {
-            return;
-        }
-        let pipelines = self.deferred_pipelines.clone();
-        let spawned = std::thread::Builder::new()
-            .name("gpui-pipeline-prewarm".into())
-            .spawn(move || pipelines.prewarm());
-        if let Err(error) = spawned {
-            log::warn!("could not start the pipeline prewarm thread: {error}");
         }
     }
 
@@ -134,7 +120,7 @@ impl DeviceState {
     /// need); the renderer makes it for a frame that draws one, with
     /// [`Self::ensure_path_intermediate`].
     pub(super) fn resize_path_intermediate(&self, size: Size<DevicePixels>) {
-        if self.path_intermediate.borrow().is_none() {
+        if !self.path_intermediate_exists() {
             return;
         }
         self.ensure_path_intermediate(size);
@@ -166,6 +152,10 @@ impl DeviceState {
                 self.is_apple_gpu,
             ));
         }
+    }
+
+    pub(crate) fn path_intermediate_exists(&self) -> bool {
+        self.path_intermediate.borrow().is_some()
     }
 
     pub(crate) fn path_intermediate(&self) -> Option<PathIntermediate> {
