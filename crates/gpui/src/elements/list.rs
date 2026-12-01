@@ -1460,7 +1460,7 @@ impl StateInner {
             if visible_height < available_height || size.is_none() {
                 // A row at or past the end of the viewport is built to be measured and dropped.
                 let measured_only = visible_height >= available_height;
-                let (mut element, element_size) = window.while_measuring_rows(measured_only, |window| {
+                let (element, element_size) = window.while_measuring_rows(measured_only, |window| {
                     let mut element = render_item(item_index, window, cx);
                     let element_size = element.layout_as_root_unsnapped(available_item_space, window, cx);
                     (element, element_size)

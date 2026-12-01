@@ -1179,7 +1179,7 @@ impl Window {
 
     /// Whether the rows being built are built to be measured and not painted: the overdraw of the list that scrolled, before a frame
     /// that moves the rows is classified (its frame callbacks are dropped), and the rows a list's layout measures without keeping
-    /// them to paint (the overdraw, the rows above the first that shows). A row that wants the next frame asked for by it must not
+    /// them to paint (the overdraw, the rows above the first that shows, and the rows `layout_all_items` measures through `measure_unshown`). A row that wants the next frame asked for by it must not
     /// note that it did.
     pub fn is_measuring_rows(&self) -> bool {
         self.scroll_patch.measuring_rows
