@@ -1379,7 +1379,8 @@ mod overdraw {
             let counters = pair.translated.counters(cx);
             assert!(pair.translated.rows(cx).start > 100, "scrolled past many viewports: {:?}", pair.translated.rows(cx));
             assert!(counters.rows_built >= 100, "{counters:?}");
-            assert_eq!(counters.rows_rebuilt > 0, overscan < 1000., "{counters:?}");
+            // A row is recorded in a region that covers the view wherever it is kept, so none is built again where it is put.
+            assert_eq!(counters.rows_rebuilt, 0, "overscan {overscan}: {counters:?}");
 
             for step in 0..30 {
                 pair.wheel(cx, -150.);
@@ -1451,13 +1452,14 @@ mod overdraw {
     }
 
     #[gpui::test]
-    fn kept_rows_past_their_region_are_built_where_they_are(cx: &mut TestAppContext) {
+    fn kept_rows_are_moved_over_their_whole_trip_and_never_built_where_they_are(cx: &mut TestAppContext) {
         let pair = Pair::with_overscan(cx, 100.);
         pair.same(cx, "before any scroll");
         let serial = pair.translated.built_whole(cx);
         let mut frames = 0;
-        // Each step moves the rows a little: after a few they have moved further than they recorded.
-        for step in 0..14 {
+        // Each step moves the rows a little: after a few they have moved much further than the overscan
+        // they were kept for, and across the view, and the region they were recorded in still covers it.
+        for step in 0..30 {
             pair.wheel(cx, 40.);
             frames += 1;
             let counters = pair.translated.counters(cx);
@@ -1468,11 +1470,11 @@ mod overdraw {
             pair.same(cx, &format!("step {step}"));
         }
         let counters = pair.translated.counters(cx);
-        assert!(counters.rows_rebuilt >= 5, "{counters:?}");
+        assert_eq!(counters.rows_rebuilt, 0, "{counters:?}");
         assert!(counters.membership_frames >= 5, "{counters:?}");
         assert_eq!(counters.mispredicted, 0, "{counters:?}");
         // And up again.
-        for step in 0..14 {
+        for step in 0..30 {
             pair.wheel(cx, -40.);
             pair.same(cx, &format!("up, step {step}"));
         }
@@ -1486,15 +1488,15 @@ mod overdraw {
     }
 
     #[gpui::test]
-    fn a_kept_row_built_again_under_the_pointer_is_still_one_frame(cx: &mut TestAppContext) {
+    fn a_kept_row_moved_under_the_pointer_is_still_one_frame(cx: &mut TestAppContext) {
         let pair = Pair::with_overscan(cx, 60.);
         for step in 0..10 {
             pair.wheel(cx, 25.);
             pair.same(cx, &format!("step {step}"));
         }
         let counters = pair.translated.counters(cx);
-        assert!(counters.rows_rebuilt >= 1, "{counters:?}");
-        // What a click reaches in the rows built again is what it reaches in a frame built whole.
+        assert_eq!(counters.rows_rebuilt, 0, "{counters:?}");
+        // What a click reaches in the rows moved is what it reaches in a frame built whole.
         assert_eq!(pair.translated.clicks(cx), pair.built.clicks(cx));
     }
 
@@ -1525,7 +1527,7 @@ mod overdraw {
         }
         let counters = pair.translated.counters(cx);
         assert!(counters.patched >= 20, "{counters:?}");
-        assert!(counters.rows_rebuilt >= 1, "{counters:?}");
+        assert_eq!(counters.rows_rebuilt, 0, "{counters:?}");
         assert_eq!(counters.mispredicted, 0, "{counters:?}");
         pair.translated.with_window(cx, |window, _| {
             assert_eq!(window.retention_mismatches(), &[] as &[String]);
@@ -2098,9 +2100,7 @@ fn fifty_steps_with_the_accessibility_tree_built_are_the_frames_built_whole_unde
         assert_eq!(counters.mispredicted, 0, "{counters:?}");
         assert_eq!(counters.reasons(ScrollPatchReason::A11y), 0, "{counters:?}");
         no_declines(&counters);
-        if overscan < 1000. {
-            assert!(counters.rows_rebuilt > 0, "rows that stay and are built again are in the steps: {counters:?}");
-        }
+        assert_eq!(counters.rows_rebuilt, 0, "overscan {overscan}: {counters:?}");
         pair.translated.with_window(cx, |window, _| {
             assert_eq!(window.retention_mismatches(), &[] as &[String]);
             assert!(window.retained_counters().verified >= 15);

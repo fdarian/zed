@@ -1,8 +1,8 @@
 //! A root that a scroll patch moves paints the glyphs that lie outside its content mask as pending
 //! glyphs (see [`crate::PendingGlyph`]). A translate moves them with the mask they were recorded
 //! under, so one that is clipped away stays so, and `Scene::insert_pending_glyph` asserts it.
-//! These tests put text at the edge of the region the roots were recorded in (the overscan past the
-//! clip), scroll it toward the clip by fractions of a pixel, and compare the frame shown with the
+//! These tests put text at the edge of the region the roots were recorded in (the clip dilated by
+//! the whole trip of a root that is kept, see [`crate::Relocation`]), scroll it toward the clip by fractions of a pixel, and compare the frame shown with the
 //! frame built whole.
 
 use super::scroll_patch_tests::shown;
@@ -19,6 +19,8 @@ use std::sync::Arc;
 const ROW: f32 = 30.;
 const VIEW: f32 = 100.;
 const OVERSCAN: f32 = 100.;
+/// How far past the clip the region of a root reaches: two overscans, two views and the row.
+const TRIP: f32 = 2. * OVERSCAN + 2. * VIEW + ROW;
 
 #[derive(Clone)]
 enum Scroller {
@@ -215,8 +217,8 @@ fn text_in_the_overscan_below_the_clip_that_a_translate_moves_is_the_frame_built
         let mut pending = 0;
         let mut patched = 0;
         let mut last = None;
-        let mut far = 150.;
-        while far < 230. {
+        let mut far = VIEW + TRIP - 50.;
+        while far < VIEW + TRIP + 30. {
             let (p, counters) = compare(scroller, far, 0., &WHEELS);
             pending += p;
             patched += counters.patched;
@@ -235,8 +237,8 @@ fn text_in_the_overscan_above_the_clip_that_a_translate_moves_is_the_frame_built
         let mut pending = 0;
         let mut patched = 0;
         let mut last = None;
-        let mut far = -150.;
-        while far < -60. {
+        let mut far = -TRIP - 50.;
+        while far < -TRIP + 40. {
             let (p, counters) = compare(scroller, far, 600., &WHEELS.map(|by| -by));
             pending += p;
             patched += counters.patched;
@@ -253,8 +255,8 @@ fn text_in_the_overscan_above_the_clip_that_a_translate_moves_is_the_frame_built
 #[test]
 fn text_that_a_wheel_brings_in_from_the_overscan_is_shown() {
     for (_name, scroller) in [("div", div_scroller as fn() -> Scroller), ("list", list_scroller)] {
-        let mut far = 140.;
-        while far < 190. {
+        let mut far = VIEW + TRIP - 60.;
+        while far < VIEW + TRIP - 10. {
             compare(scroller, far, 0., &[60., 5., 60., 5., 60., -150., 0.5]);
             far += 1.;
         }
@@ -265,8 +267,8 @@ fn text_that_a_wheel_brings_in_from_the_overscan_is_shown() {
 fn text_at_the_edge_of_the_region_is_the_frame_built_whole_for_fractions_of_a_pixel() {
     let wheels = [0.1, 0.1, 0.7, 0.13, 0.37, 2.9, 0.01, 11.11, 0.3, -0.3, -3.3, -0.1];
     for (_name, scroller) in [("div", div_scroller as fn() -> Scroller), ("list", list_scroller)] {
-        let mut far = 160.;
-        while far < 215. {
+        let mut far = VIEW + TRIP - 40.;
+        while far < VIEW + TRIP + 15. {
             compare(scroller, far, 0., &wheels);
             far += 0.25;
         }

@@ -617,6 +617,29 @@ fn a_culled_root_that_comes_into_reach_is_built(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn a_root_recorded_at_the_edge_of_what_is_kept_is_moved_across_the_clip_and_out_the_other_side(cx: &mut TestAppContext) {
+    // A root is kept from the overscan before the clip, which is where it is recorded when it comes in: its region has to cover
+    // the clip for as long as it is kept, that is across the clip and the overscan past it, and for the wheel that moves it
+    // past that before a frame that builds culls it. Wheels that carry the roots through the clip and past it, and back, leave
+    // no root with a region that stops covering it.
+    let page = || {
+        let mut page = Page::standard();
+        page.spacer = false;
+        page
+    };
+    let wheels: Vec<f32> = std::iter::repeat_n(25., 24).chain(std::iter::repeat_n(-25., 24)).collect();
+    // The frames are not compared with the ones built whole: a root that a translate moves out of what is kept keeps its
+    // hitbox until a frame that builds drops it.
+    let (_, counters) = after_wheels(cx, page(), true, &wheels);
+    assert!(counters.patched >= 6, "{counters:?}");
+    assert_eq!(counters.reasons(ScrollPatchReason::Region), 0, "{counters:?}");
+    for cause in [ScrollPatchCause::RegionTop, ScrollPatchCause::RegionBottom, ScrollPatchCause::RegionSide] {
+        assert_eq!(counters.held_cause(cause), 0, "{cause:?}: {counters:?}");
+    }
+    assert_eq!(counters.mispredicted, 0, "{counters:?}");
+}
+
+#[gpui::test]
 fn roots_that_are_not_relocatable_are_not_runs(cx: &mut TestAppContext) {
     let mut page = Page::standard();
     page.overscan = None;

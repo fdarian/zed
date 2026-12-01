@@ -1550,14 +1550,6 @@ fn rows_that_hand_a_box_over_come_from_past_the_region_built_and_are_moved_again
     scroll_through(&pair, cx, &[1007.]);
     let moved = pair.counters(cx);
     assert!(moved.relocations > settled.relocations, "{moved:?}");
-
-    // A scroll by more than the overscan leaves a part of the view that the region of a row does not cover.
-    let pair = Pair::in_context(cx, rows(60, 40., Kind::Lifting), 1., Rounding::Nothing);
-    pair.draw(cx);
-    let before = pair.counters(cx);
-    scroll_through(&pair, cx, &[150.]);
-    let after = pair.counters(cx);
-    assert!(after.relocation_misses(RelocationMiss::Region) > before.relocation_misses(RelocationMiss::Region), "{after:?}");
 }
 
 #[test]

@@ -1616,12 +1616,27 @@ pub struct Relocation {
 }
 
 impl Relocation {
-    /// A recording of a subtree in a region that reaches `overscan` past the content mask
-    /// `ambient` around it.
-    pub(crate) fn new(ambient: ContentMask<Pixels>, overscan: Pixels, direct: bool) -> Self {
+    /// A recording of a subtree, which paints in `reach`, in a region that covers the content mask
+    /// `ambient` around it wherever it is kept.
+    ///
+    /// A subtree is kept while it is within `overscan` of the mask, on either side, so the
+    /// farthest it goes from where it was recorded, before a frame that builds culls it, is
+    /// `overscan` before the mask, across it and `overscan` past it: `2 * overscan` and the size of
+    /// the mask and of the subtree. Frames that only move what is recorded cull nothing, and one
+    /// moves the subtree past where it is kept by as much as its scroll: the region reaches one
+    /// more size of the mask, which is as much as such a frame can be taken to move it, past the
+    /// mask on each side, in each axis.
+    pub(crate) fn new(ambient: ContentMask<Pixels>, overscan: Pixels, reach: Bounds<Pixels>, direct: bool) -> Self {
+        let trip = size(
+            overscan + overscan + ambient.bounds.size.width * 2. + reach.size.width,
+            overscan + overscan + ambient.bounds.size.height * 2. + reach.size.height,
+        );
         Self {
             info: RelocationInfo {
-                region: ambient.bounds.dilate(overscan),
+                region: Bounds::new(
+                    ambient.bounds.origin - point(trip.width, trip.height),
+                    ambient.bounds.size + trip + trip,
+                ),
                 rounded: Vec::new(),
                 decisions: Vec::new(),
             },
@@ -1637,10 +1652,10 @@ impl Relocation {
 
     /// A recording of a subtree in a culled one, under the content mask `ambient` around it.
     pub(crate) fn culled(ambient: ContentMask<Pixels>, direct: bool) -> Self {
-        Self {
-            culled: true,
-            ..Self::new(ambient, Pixels::ZERO, direct)
-        }
+        let mut relocation = Self::new(ambient, Pixels::ZERO, Bounds::default(), direct);
+        relocation.info.region = ambient.bounds;
+        relocation.culled = true;
+        relocation
     }
 
     /// The content mask that cuts what the subtree puts in the frame where it is put: the rectangle of
@@ -3502,7 +3517,7 @@ pub(crate) struct SubtreeText {
 impl SubtreeText {
     pub(crate) fn new(loose: bool, strict: &str, loosened: &str) -> Self {
         let normalized = |text: &str| strip_what_holds_nothing(&strip_draw_orders(text));
-        Self { loose, strict: normalized(strict), loosened: normalized(loosened) }
+        Self { loose, strict: normalized(strict), loosened: strip_empty_cells(&normalized(loosened)) }
     }
 
     /// The texts of the two sides if they differ. They are compared without what only a region
@@ -3566,6 +3581,41 @@ fn strip_empty_replaced(text: &str) -> String {
                 parent.1 = true;
             }
             kept.push(line);
+        }
+    }
+    let mut out = kept.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// `text` without the cells of lifted boxes that hold nothing. A box that escapes a clip, in a
+/// subtree recorded in a region that reaches past that clip, has a cell in the recording where a
+/// build, which culls the box there, has none.
+fn strip_empty_cells(text: &str) -> String {
+    const EMPTY: [&str; 8] = [
+        "lifted",
+        "tab stops []",
+        "a11y []",
+        "children []",
+        "authors []",
+        "focusables []",
+        "bounds []",
+        "actions 0 focus None None asked false",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if lines[at..].starts_with(&EMPTY) {
+            if kept.last().is_some_and(|last| last.is_empty()) {
+                kept.pop();
+            }
+            at += EMPTY.len();
+        } else {
+            kept.push(lines[at]);
+            at += 1;
         }
     }
     let mut out = kept.join("\n");
