@@ -9,7 +9,7 @@
 //! it: anything else needs a build, and the frame is built whole (the causes under
 //! [`ScrollPatchReason::NotRelocatable`]).
 
-use std::cell::RefCell;
+use std::cell::{OnceCell, RefCell};
 
 use super::*;
 use crate::elements::snap_scroll_offset;
@@ -353,6 +353,11 @@ impl Window {
         }
     }
 
+    /// Whether the scroller being built is a `div`, whose roots take their reach.
+    pub(crate) fn scroll_patch_in_div(&self) -> bool {
+        self.next_frame.scroll.div_of_open().is_some()
+    }
+
     /// What culling is about to test, if a scroller that is a `div` is open: the clip it compares with.
     pub(crate) fn scroll_patch_begin_cull(&mut self, mask: Bounds<Pixels>) -> bool {
         let tracing = self.next_frame.scroll.div_of_open().is_some();
@@ -455,6 +460,18 @@ impl Window {
         self.rendered_frame.hitboxes.iter().enumerate().map(|(ix, hitbox)| (hitbox.id, ix)).collect()
     }
 
+    /// Where the frame holds the hitboxes with these ids, for the few a translate looks for that no root's range says.
+    fn hitboxes_with_ids(&self, ids: &[HitboxId]) -> FxHashMap<HitboxId, usize> {
+        let wanted: FxHashSet<HitboxId> = ids.iter().copied().collect();
+        let mut found = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
+        for (ix, hitbox) in self.rendered_frame.hitboxes.iter().enumerate() {
+            if wanted.contains(&hitbox.id) {
+                found.insert(hitbox.id, ix);
+            }
+        }
+        found
+    }
+
     /// Classifies the frame drawn after the scroll of a `div`, as [`Window::scroll_verdict`] does for a list.
     pub(super) fn div_verdict(&self, view: EntityId, cx: &App) -> Verdict {
         use ScrollPatchReason as Reason;
@@ -545,6 +562,10 @@ impl Window {
                         state.would_place(total, &run.ambient, run.exact_clips, reach)
                     })
                     .unwrap_or(Err(ScrollMiss::Unrecorded));
+                let place = match place {
+                    Err(ScrollMiss::Region(_)) if self.is_hidden_past_region(run, total, shift) => Ok(()),
+                    place => place,
+                };
                 (run, total, place)
             })
             .collect();
@@ -587,7 +608,7 @@ impl Window {
         if loose.stuck > 0 {
             held.cause(ScrollPatchCause::Unrooted);
         } else if !div.unrooted.is_empty() {
-            let at = self.hitbox_places();
+            let at = self.hitboxes_with_ids(&div.unrooted);
             let movable = div.unrooted.iter().all(|id| {
                 at.get(id).is_some_and(|ix| {
                     let hitbox = &self.rendered_frame.hitboxes[*ix];
@@ -640,6 +661,33 @@ impl Window {
         }
     }
 
+    /// Whether a root of a `div` that the region of its recording does not cover at `total` may be put there all the
+    /// same: it is clipped away where it is and where it goes, and so is everything that its recording left out (what
+    /// culling and the glyph skips of the region omitted), which lies within the reach of the root. A build of the
+    /// frame does not cull such a root either (its owner's outset reaches the overscan of the scroller), it paints it
+    /// clipped away, so its operations and hitboxes are what the translate leaves. Not when the reach is not known.
+    fn is_hidden_past_region(&self, run: &ScrollRun, total: Point<Pixels>, shift: Point<Pixels>) -> bool {
+        let Some(reach) = run.reach else {
+            return false;
+        };
+        let moved = Bounds::new(reach.origin + shift, reach.size);
+        let apart = |mask: Bounds<Pixels>| {
+            let mask = if mask.is_empty() { mask } else { mask.dilate(px(1.)) };
+            reach_is_apart_from_mask(mask, reach) && reach_is_apart_from_mask(mask, moved)
+        };
+        if !apart(run.ambient.bounds) || !apart(run.paint_mask.bounds) {
+            return false;
+        }
+        let Some(source) = self.peek_element_state(&run.id, |state: &RetainedState| {
+            state.clips_fit_past_region(total, &run.ambient).then(|| state.scroll_source()).flatten()
+        }).flatten() else {
+            return false;
+        };
+        let clip = self.replay_clip(&run.paint_mask);
+        let (before, after) = (run.delta.scale(self.scale_factor), total.scale(self.scale_factor));
+        run.is_clipped_away_at(&source, before, &clip) && run.is_clipped_away_at(&source, after, &clip)
+    }
+
     /// Where the owner of each bar of the frame shown puts its thumb at the new position, or what stops it.
     pub(super) fn plan_thumbs(&self, held: &mut Held) -> Vec<(usize, Option<Bounds<Pixels>>)> {
         let mut thumbs = Vec::new();
@@ -676,7 +724,9 @@ impl Window {
         if div.translated.as_ref().is_some_and(|owner| !(owner.ready)()) {
             return Err(ScrollApplyDecline::Window);
         }
-        let places = self.hitbox_places();
+        // Of every hitbox of the frame, which only a root that a stacking context took the hitboxes of, one that comes in, and
+        // one that leaves need: the other roots are found by the range they hold.
+        let places = OnceCell::new();
         let mut moves = Vec::new();
         let mut membership = MembershipPlan::default();
         for (index, run) in self.div_runs(div.id) {
@@ -686,7 +736,7 @@ impl Window {
                     .flatten()
                     .ok_or(ScrollApplyDecline::Row)?;
                 let edit = RunEdit { from: index, removed: 1, added: Vec::new(), by_position: true };
-                let removal = self.plan_root_removal(&part, run.lifted.then_some(&places), edit).ok_or(ScrollApplyDecline::Splice)?;
+                let removal = self.plan_root_removal(&part, run.lifted.then(|| places.get_or_init(|| self.hitbox_places())), edit).ok_or(ScrollApplyDecline::Splice)?;
                 membership.removals.push(removal);
                 membership.removed += 1;
                 continue;
@@ -705,7 +755,7 @@ impl Window {
                 .peek_element_state(&run.id, |state: &RetainedState| state.frame_part(self))
                 .flatten()
                 .ok_or(ScrollApplyDecline::Row)?;
-            let at = self.plan_root_entry(&part, &places, entering.follows).ok_or(ScrollApplyDecline::Splice)?;
+            let at = self.plan_root_entry(&part, places.get_or_init(|| self.hitbox_places()), entering.follows).ok_or(ScrollApplyDecline::Splice)?;
             let (around, lift_z) = run.around.clone().zip(run.lift_z).ok_or(ScrollApplyDecline::Row)?;
             let anchor = match entering.follows {
                 true => (*run.hitbox_ids.last().ok_or(ScrollApplyDecline::Hitboxes)?, true),
@@ -728,8 +778,9 @@ impl Window {
             });
         }
         let thumbs = self.plan_thumb_moves(prediction)?;
+        let unrooted = self.hitboxes_with_ids(&div.unrooted);
         for id in &div.unrooted {
-            let ix = *places.get(id).ok_or(ScrollApplyDecline::Hitboxes)?;
+            let ix = *unrooted.get(id).ok_or(ScrollApplyDecline::Hitboxes)?;
             let moved = self.rendered_frame.hitboxes[ix].scrolled_by(prediction.shift).ok_or(ScrollApplyDecline::Hitboxes)?;
             membership.scrolled_hitboxes.push((*id, moved));
         }
@@ -745,7 +796,8 @@ impl Window {
     ) -> Option<(ScrollTranslated, ScrollTranslation)> {
         // By id: a root that was taken out of the frame took its hitboxes with it, and the places moved.
         if !scrolled_hitboxes.is_empty() {
-            let places = self.hitbox_places();
+            let ids: Vec<HitboxId> = scrolled_hitboxes.iter().map(|(id, _)| *id).collect();
+            let places = self.hitboxes_with_ids(&ids);
             for (id, hitbox) in scrolled_hitboxes {
                 let ix = *places.get(&id).expect("a hitbox no root holds is still in the frame the translate writes");
                 self.rendered_frame.hitboxes[ix] = hitbox;

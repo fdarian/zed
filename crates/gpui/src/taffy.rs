@@ -1993,19 +1993,14 @@ impl TaffyLayoutEngine {
 
     /// The boxes a pick reads are those of the layout before: a root a translate put in is where that layout had it. What was read
     /// of the boxes before is not what a pick reads, and what the pick reads is not what the layout after it does.
+    ///
+    /// Both maps are caches that [`Self::layout_bounds`] refills from the taffy layout, the origin seeds and the recorded places, and
+    /// [`Self::end_picking`] drops again, so a pick starts from empty ones. Dropping only what is under each `Unplaced::At` root means
+    /// walking all of its subtree, and the marks pile up across translates until a frame built whole ends the pass.
     fn begin_picking(&mut self) {
         self.lay_out_entered_roots_of_scrollers_that_moved();
-        let mut stack: Vec<LayoutId> = self
-            .unplaced
-            .iter()
-            .filter(|(_, unplaced)| matches!(unplaced, Unplaced::At(_)))
-            .map(|(id, _)| *id)
-            .collect();
-        while let Some(id) = stack.pop() {
-            self.absolute_layout_bounds.remove(&id);
-            self.absolute_outer_origins.remove(&id);
-            stack.extend((0..self.taffy.child_count(id.0)).map(|index| LayoutId(self.taffy.child_at_index(id.0, index).expect(EXPECT_MESSAGE))));
-        }
+        self.absolute_layout_bounds.clear();
+        self.absolute_outer_origins.clear();
         self.picking = true;
     }
 
