@@ -1891,8 +1891,11 @@ fn a_root_wholly_outside_the_clip_is_not_patched_and_one_that_is_partly_in_is(cx
     page.patchable = true;
     page.culls = false;
     let fixture = Fixture::open(cx, page);
+    // The embedder says that the roots run: a root that is idle is patched wherever it is.
     let blocker = |fixture: &Fixture, cx: &mut TestAppContext, row: usize| {
-        fixture.with_window(cx, |window| window.patch_blocker(&ElementId::from(("row", row))))
+        let idle = fixture.with_window(cx, |window| window.patch_blocker(&ElementId::from(("row", row))));
+        assert_eq!(idle, None, "row {row}, which is idle");
+        fixture.with_window(cx, |window| window.patch_blocker_while_running(&ElementId::from(("row", row))))
     };
     assert_eq!(blocker(&fixture, cx, 0), None, "a root at the place it was recorded at");
     assert_eq!(blocker(&fixture, cx, 3), None, "a root that the clip cuts");
@@ -1905,4 +1908,28 @@ fn a_root_wholly_outside_the_clip_is_not_patched_and_one_that_is_partly_in_is(cx
     assert_eq!(blocker(&fixture, cx, 1), None, "row 1 is still in the clip");
     fixture.scroll(cx, 10., 12., -20.);
     assert_eq!(blocker(&fixture, cx, 0), None, "partly in the clip again");
+}
+
+#[gpui::test]
+fn a_commit_to_a_root_wholly_outside_the_clip_that_no_run_is_in_is_patched(cx: &mut TestAppContext) {
+    let mut page = Page::standard();
+    page.patchable = true;
+    page.culls = false;
+    let fixture = Fixture::open(cx, page);
+    // The roots are 30 high in a clip of 100: row 4 is below it, recorded in the overscan.
+    assert_eq!(fixture.with_window(cx, |window| window.patch_blocker(&ElementId::from(("row", 4usize)))), None);
+    fixture.with_window(cx, |window| {
+        window.set_frame_patcher(Some(Rc::new(move |window: &mut Window, cx: &mut App| {
+            // The row as `Page::row` builds it, in another colour.
+            let row = div().id(("row", 4usize)).bg(crate::red()).w(px(80.)).h(px(ROW)).absolute().top(px(4. * ROW)).always_hitbox().into_any_element();
+            window.repaint_in_place(vec![(ElementId::from(("row", 4usize)), row)], cx, |_, _| true).is_ok()
+        })));
+    });
+    cx.update_window(fixture.window, |_, window, cx| {
+        window.request_tick();
+        window.draw(cx).clear(cx);
+    })
+    .unwrap();
+    let patches = cx.update_window(fixture.window, |_, window, _| window.patch_counters()).unwrap();
+    assert_eq!((patches.patched_frames, patches.total_declines()), (1, 0), "{patches:?}");
 }

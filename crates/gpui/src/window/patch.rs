@@ -99,9 +99,9 @@ pub enum PatchDecline {
     /// that the frame would show it: its offset has to clamp, or it paints a scrollbar whose thumb
     /// changes.
     ScrollExtent,
-    /// The root lies wholly outside the content mask it was recorded under (a scroll that no translate made, or a
-    /// translate, took it out of its scroller's clip): a frame built whole culls it and leaves out the operations
-    /// that the clip hides, which a patch that paints it in its region would write into the log.
+    /// A root that holds a running transition lies wholly outside the content mask it was recorded under (a scroll took it
+    /// out of its scroller's clip, or it was recorded there within the overscan), see [`Window::patch_blocker_while_running`]:
+    /// a frame built whole culls it and leaves out the operations that the clip hides, which a patch would write into the log.
     OutsideClip,
     /// The embedder refused the patch.
     Rejected,
@@ -916,15 +916,23 @@ impl Window {
     }
 
     /// Why [`Window::repaint_in_place`] would decline the retained root `id` of the rendered frame
-    /// before it paints it, if it would: the root is not patchable, was recorded to be put elsewhere
-    /// and the frame has it elsewhere, or has it wholly outside the content mask it was recorded under
-    /// ([`PatchDecline::OutsideClip`]). An embedder asks before it builds a root for nothing.
+    /// before it paints it, if it would: the root is not patchable, or was recorded to be put elsewhere
+    /// and the frame has it elsewhere. An embedder asks before it builds a root for nothing.
     pub fn patch_blocker(&self, id: &ElementId) -> Option<PatchDecline> {
         match self.rendered_frame.patchable.get(id) {
-            Some(Some(unit)) if self.lies_outside_its_clip(unit) => Some(PatchDecline::OutsideClip),
             Some(Some(_)) => None,
             _ if self.rendered_frame.relocated.contains(id) => Some(PatchDecline::Relocated),
             _ => Some(PatchDecline::UnknownUnit),
+        }
+    }
+
+    /// [`Self::patch_blocker`] for a root that holds a running transition, which is also [`PatchDecline::OutsideClip`] when the
+    /// frame has the root wholly outside the content mask it was recorded under. The embedder says that the root runs, as gpui
+    /// does not know: a root that is idle and outside its clip (a row of the overdraw that data updates) is patched as any other.
+    pub fn patch_blocker_while_running(&self, id: &ElementId) -> Option<PatchDecline> {
+        match self.rendered_frame.patchable.get(id) {
+            Some(Some(unit)) if self.lies_outside_its_clip(unit) => Some(PatchDecline::OutsideClip),
+            _ => self.patch_blocker(id),
         }
     }
 
@@ -1103,9 +1111,6 @@ impl Window {
             let Some(Some(unit)) = self.rendered_frame.patchable.get(&id).cloned() else {
                 return Err(self.patch_blocker(&id).expect("a root that is not registered has a blocker"));
             };
-            if self.lies_outside_its_clip(&unit) {
-                return Err(PatchDecline::OutsideClip);
-            }
             let (source, relaid_before) = match earlier.remove(&id) {
                 Some((source, relaid)) => (source, relaid),
                 None => {
