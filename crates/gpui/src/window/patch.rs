@@ -99,13 +99,17 @@ pub enum PatchDecline {
     /// that the frame would show it: its offset has to clamp, or it paints a scrollbar whose thumb
     /// changes.
     ScrollExtent,
+    /// The root lies wholly outside the content mask it was recorded under (a scroll that no translate made, or a
+    /// translate, took it out of its scroller's clip): a frame built whole culls it and leaves out the operations
+    /// that the clip hides, which a patch that paints it in its region would write into the log.
+    OutsideClip,
     /// The embedder refused the patch.
     Rejected,
 }
 
 impl PatchDecline {
     /// Every reason.
-    pub const ALL: [PatchDecline; 17] = [
+    pub const ALL: [PatchDecline; 18] = [
         PatchDecline::PendingView,
         PatchDecline::Refreshing,
         PatchDecline::UnknownUnit,
@@ -122,6 +126,7 @@ impl PatchDecline {
         PatchDecline::Registrations,
         PatchDecline::Operations,
         PatchDecline::ScrollExtent,
+        PatchDecline::OutsideClip,
         PatchDecline::Rejected,
     ];
 
@@ -340,6 +345,16 @@ pub(crate) struct PatchUnit {
 impl PatchUnit {
     pub(crate) fn name(&self) -> &ElementId {
         &self.name
+    }
+
+    /// The content mask the root is painted under, when it is a plain one: no transform is around it, so that the mask is
+    /// in the space of the window.
+    fn recorded_content_mask(&self) -> Option<ContentMask<Pixels>> {
+        let surroundings = match &self.placement {
+            Placement::InPlace => &self.prepaint,
+            Placement::Deferred { paint } => paint.as_ref()?,
+        };
+        surroundings.transforms.is_empty().then(|| surroundings.content_mask.clone())
     }
 
     /// Notes that a frame replayed the root, under the dispatch node and hitbox that are open now: a patch
@@ -901,14 +916,32 @@ impl Window {
     }
 
     /// Why [`Window::repaint_in_place`] would decline the retained root `id` of the rendered frame
-    /// before it paints it, if it would: the root is not patchable, or was recorded to be put elsewhere
-    /// and the frame has it elsewhere. An embedder asks before it builds a root for nothing.
+    /// before it paints it, if it would: the root is not patchable, was recorded to be put elsewhere
+    /// and the frame has it elsewhere, or has it wholly outside the content mask it was recorded under
+    /// ([`PatchDecline::OutsideClip`]). An embedder asks before it builds a root for nothing.
     pub fn patch_blocker(&self, id: &ElementId) -> Option<PatchDecline> {
         match self.rendered_frame.patchable.get(id) {
+            Some(Some(unit)) if self.lies_outside_its_clip(unit) => Some(PatchDecline::OutsideClip),
             Some(Some(_)) => None,
             _ if self.rendered_frame.relocated.contains(id) => Some(PatchDecline::Relocated),
             _ => Some(PatchDecline::UnknownUnit),
         }
+    }
+
+    /// Whether the frame has `unit`, which a scroll put away from where it was recorded, wholly outside the content mask it
+    /// was recorded under. A frame built whole culls it, and a patch paints it in the region it was recorded in and puts
+    /// what it paints where the frame has it, which writes the operations that the mask hides into the log: the verifier
+    /// compares the log, and the picture is the same either way. A root at its recorded place is clipped as the frame does
+    /// it, so only a root that moved is asked. A root that may lay out again ([`Retained::patchable_relayout`]) is not: a
+    /// scroller's anchor, which a patch of a root above the view keeps in place, is one such patch, and it is the owner's.
+    ///
+    /// Read from what gpui has current outside a draw, the place the recording was made at and how far since a scroll
+    /// moved it, and not from what an owner painted: the latter is not updated for a root that was culled.
+    fn lies_outside_its_clip(&self, unit: &PatchUnit) -> bool {
+        let Some(mask) = unit.recorded_content_mask().filter(|_| !unit.relayout) else {
+            return false;
+        };
+        self.peek_element_state(&unit.id, |state: &RetainedState| state.lies_outside(&mask, unit.cull_outset)).unwrap_or(false)
     }
 
     /// Lays out and prepaints, ahead of the draw, the retained roots that the next draw will paint
@@ -1070,6 +1103,9 @@ impl Window {
             let Some(Some(unit)) = self.rendered_frame.patchable.get(&id).cloned() else {
                 return Err(self.patch_blocker(&id).expect("a root that is not registered has a blocker"));
             };
+            if self.lies_outside_its_clip(&unit) {
+                return Err(PatchDecline::OutsideClip);
+            }
             let (source, relaid_before) = match earlier.remove(&id) {
                 Some((source, relaid)) => (source, relaid),
                 None => {

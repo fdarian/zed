@@ -77,6 +77,8 @@ struct Page {
     dividers: bool,
     /// The roots have a hitbox.
     hitboxes: bool,
+    /// The roots are patchable.
+    patchable: bool,
     /// Another scroller in the content.
     nested: bool,
     /// The box that holds the roots is inside a box of this height that clips it and is not a root, with a box after it.
@@ -380,6 +382,9 @@ impl Page {
         if self.culls {
             row = row.cull_outset(Some(Edges::all(px(0.))));
         }
+        if self.patchable {
+            row = row.patchable();
+        }
         if spacer {
             row = row.lift_z(z);
         }
@@ -503,6 +508,7 @@ impl Page {
             spacer_paints: false,
             dividers: false,
             hitboxes: true,
+            patchable: false,
             nested: false,
             wrapper: None,
             row_scroller: false,
@@ -1877,4 +1883,24 @@ fn a_child_in_a_holder_whose_area_no_width_multiplies_back_to_declines(cx: &mut 
         );
         assert!(entered_in(holder).available_space(window).is_none());
     });
+}
+
+#[gpui::test]
+fn a_root_that_a_scroll_took_wholly_out_of_the_clip_is_not_patched_and_one_that_is_partly_in_is(cx: &mut TestAppContext) {
+    let mut page = Page::standard();
+    page.patchable = true;
+    page.culls = false;
+    let fixture = Fixture::open(cx, page);
+    let blocker = |fixture: &Fixture, cx: &mut TestAppContext, row: usize| {
+        fixture.with_window(cx, |window| window.patch_blocker(&ElementId::from(("row", row))))
+    };
+    assert_eq!(blocker(&fixture, cx, 0), None, "a root at the place it was recorded at");
+    // Row 0 is above the clip from 30 on, and row 1 from 60. The steps are translates, which move the roots that stay.
+    fixture.scroll(cx, 10., 12., 20.);
+    assert_eq!(blocker(&fixture, cx, 0), None, "partly in the clip");
+    fixture.scroll(cx, 10., 12., 20.);
+    assert_eq!(blocker(&fixture, cx, 0), Some(PatchDecline::OutsideClip), "wholly above it");
+    assert_eq!(blocker(&fixture, cx, 1), None, "row 1 is still in the clip");
+    fixture.scroll(cx, 10., 12., -20.);
+    assert_eq!(blocker(&fixture, cx, 0), None, "partly in the clip again");
 }
