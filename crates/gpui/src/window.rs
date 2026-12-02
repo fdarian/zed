@@ -938,6 +938,22 @@ impl MouseListener {
     }
 }
 
+/// What [`Window::line_height`] reads of a paint, kept for a handler that resolves it later.
+pub(crate) struct LineHeightSource {
+    text_style: TextStyle,
+    rem_size: Pixels,
+    scale_factor: f32,
+}
+
+impl LineHeightSource {
+    pub(crate) fn line_height(&self, window: &Window) -> Pixels {
+        window
+            .text_system()
+            .line_height(&self.text_style, self.rem_size, self.scale_factor)
+            .round()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
@@ -4776,9 +4792,19 @@ impl Window {
 
     /// The line height associated with the current text style.
     pub fn line_height(&self) -> Pixels {
-        self.text_system()
-            .line_height(&self.text_style(), self.rem_size(), self.scale_factor())
-            .round()
+        self.line_height_source().line_height(self)
+    }
+
+    /// Captures what [`Self::line_height`] reads of the paint in progress (the text-style stack
+    /// and the rem size are not valid in an event handler), so the line height can be resolved
+    /// later, or never. Resolving a `normal` line height loads the style's font, which a handler
+    /// that rarely needs the value should not make every frame pay for.
+    pub(crate) fn line_height_source(&self) -> LineHeightSource {
+        LineHeightSource {
+            text_style: self.text_style(),
+            rem_size: self.rem_size(),
+            scale_factor: self.scale_factor(),
+        }
     }
 
     /// Rounds a logical value to the nearest device pixel.
