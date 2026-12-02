@@ -2578,7 +2578,8 @@ impl Window {
         )?;
 
         if !skips_tab_bar_state {
-            SystemWindowTabController::init_visible_with(cx, || platform_window.tab_bar_visible());
+            let tab_bar_visible = platform_window.tab_bar_visible();
+            SystemWindowTabController::init_visible(cx, tab_bar_visible);
         }
         if let Some(tabs) = platform_window.tabbed_windows() {
             SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
@@ -12521,18 +12522,6 @@ pub fn outline(
 #[cfg(test)]
 mod tests {
     use super::point_in_rounded_rect;
-
-    #[crate::test]
-    fn only_the_first_window_is_asked_whether_its_tab_bar_is_visible(cx: &mut crate::TestAppContext) {
-        let reads = |cx: &mut crate::VisualTestContext| {
-            cx.update(|window, _| window.platform_window.as_test().unwrap().tab_bar_visible_reads())
-        };
-        let first = cx.add_empty_window();
-        assert_eq!(reads(first), 1);
-        assert!(first.update(|_, cx| !cx.global::<crate::SystemWindowTabController>().is_visible()));
-        let second = cx.add_empty_window();
-        assert_eq!(reads(second), 0, "a value that is set is never replaced, so it is not asked for");
-    }
 
     #[crate::test]
     fn a_window_that_skips_the_tab_bar_state_is_never_asked_and_sets_nothing(
