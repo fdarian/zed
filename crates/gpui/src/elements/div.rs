@@ -2179,11 +2179,18 @@ fn prepaint_unlifted_child(
             let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
             let culled = window.scroll_patch_note_culled(is_root);
             child.prepaint_culled(window, cx);
-            window.scroll_patch_note_culled_root(culled);
+            window.scroll_patch_note_child_root(culled);
             return;
         }
     }
+    let kept = window.scroll_patch_keeps_run_places().then(|| {
+        let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
+        window.scroll_patch_note_kept(is_root)
+    });
     child.prepaint(window, cx);
+    if let Some(kept) = kept {
+        window.scroll_patch_note_child_root(kept);
+    }
 }
 
 /// A frame state for a `Div` element, which contains layout IDs for its children.
@@ -2826,10 +2833,10 @@ impl Div {
                             window.mark_lifted(*ordinal);
                         } else {
                             let child = &mut self.children[idx];
-                            if child.is_culled_root()
+                            if window.scroll_patch_keeps_run_paints()
                                 && let Some(root) = child.downcast_mut::<crate::Retained>().and_then(|root| root.state_id())
                             {
-                                window.scroll_patch_note_culled_painted(root);
+                                window.scroll_patch_note_run_painted(root);
                             }
                             child.paint(window, cx);
                         }

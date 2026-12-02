@@ -419,8 +419,6 @@ trait ElementObject {
 
     fn cull_outset(&self) -> Option<Edges<Pixels>>;
 
-    fn is_culled_root(&self) -> bool;
-
     fn prepaint(&mut self, window: &mut Window, cx: &mut App);
 
     fn paint(&mut self, window: &mut Window, cx: &mut App);
@@ -928,10 +926,6 @@ where
         self.element.cull_outset()
     }
 
-    fn is_culled_root(&self) -> bool {
-        matches!(self.phase, ElementDrawPhase::Prepaint { culled: Culled::Root, .. })
-    }
-
     #[inline]
     fn layout_as_root(
         &mut self,
@@ -989,11 +983,6 @@ impl AnyElement {
     /// forward this: it is never culled.
     pub fn cull_outset(&self) -> Option<Edges<Pixels>> {
         self.0.cull_outset()
-    }
-
-    /// Whether the element stored in this `AnyElement` was prepainted as the top of a culled subtree, which it is painted as next.
-    pub(crate) fn is_culled_root(&self) -> bool {
-        self.0.is_culled_root()
     }
 
     /// Request the layout ID of the element stored in this `AnyElement`.

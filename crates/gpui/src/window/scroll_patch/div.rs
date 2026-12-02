@@ -15,6 +15,10 @@
 //! surroundings captured at the root when it was culled and painted ([`DivFrame::places`]: the root can be in any box of the scroller),
 //! and put in the place of the empty run, as a row of a list that is built again is (`rebuild.rs`). A child that is not a root, or
 //! the owner does not know, holds the frame as before ([`ScrollPatchCause::Entered`]).
+//!
+//! **A root whose recording runs out.** A root that is not culled is built again the same way when the scroll puts it where its
+//! recording does not cover ([`ScrollMiss::Region`]) or under another clip ([`ScrollMiss::Clip`]), as a row of a list is: the scroller
+//! keeps the surroundings of every root while a builder is installed, and the build records the root again around where it is now.
 
 use std::cell::RefCell;
 
@@ -173,12 +177,13 @@ enum Place {
     Paint,
 }
 
-/// Which child culling just left out, see [`Window::scroll_patch_note_culled`].
-pub(crate) struct CulledMark(Option<CulledChild>);
+/// Which child of a scroller is about to be prepainted, culled or not, see [`Window::scroll_patch_note_culled`] and
+/// [`Window::scroll_patch_note_kept`].
+pub(crate) struct ChildMark(Option<ChildRoot>);
 
-struct CulledChild {
-    /// Where its entry is among the ones of the scroller, and how many runs the frame had before it.
-    entry: usize,
+struct ChildRoot {
+    /// Where its entry is among the ones culling left out, if it was left out, and how many runs the frame had before it.
+    culled: Option<usize>,
     runs: usize,
     /// The surroundings the child is prepainted in, captured when it is a relocatable root and a builder is installed.
     surroundings: Option<Rc<RowSurroundings>>,
@@ -192,7 +197,8 @@ pub(crate) struct DivFrame {
     translated: Option<ScrollTranslated>,
     /// The offset the content was built at, as prepaint left it.
     scrolled: Point<Pixels>,
-    /// Where each culled root was prepainted and painted, for it to be built there when a scroll puts it into reach.
+    /// Where each root was prepainted and painted, for it to be built there when a scroll puts it into reach or its recording runs
+    /// out of the region it was made for.
     places: FxHashMap<GlobalElementId, RunPlace>,
     /// The offset the places were captured at, which the element offset in them is of.
     pub(super) captured_at: Point<Pixels>,
@@ -452,26 +458,43 @@ impl Window {
     /// The child just tested was culled: where culling looked for it is what the scroller keeps of it. `root` says it is a
     /// relocatable root, whose surroundings are kept for a builder to build it in. The child is prepainted next, and
     /// [`Window::scroll_patch_note_culled_root`] is told what came of it.
-    pub(crate) fn scroll_patch_note_culled(&mut self, root: bool) -> CulledMark {
+    pub(crate) fn scroll_patch_note_culled(&mut self, root: bool) -> ChildMark {
         let frame = &mut self.next_frame.scroll;
         if frame.cull.reaches.is_empty() || self.retained.relocation.is_some() {
-            return CulledMark(None);
+            return ChildMark(None);
         }
         let reaches = mem::take(&mut frame.cull.reaches);
         let mask = frame.cull.mask;
         let runs = frame.runs.len();
         let Some(open) = frame.open.last_mut().filter(|open| open.div) else {
-            return CulledMark(None);
+            return ChildMark(None);
         };
         open.culled.push(Culled { reaches, mask, run: None });
-        let entry = open.culled.len() - 1;
+        let culled = open.culled.len() - 1;
         let surroundings = if root && self.scroll_patch.builder.is_some() { self.run_surroundings(Place::Prepaint) } else { None };
-        CulledMark(Some(CulledChild { entry, runs, surroundings }))
+        ChildMark(Some(ChildRoot { culled: Some(culled), runs, surroundings }))
     }
 
-    /// The culled child `mark` is of was prepainted: when it left exactly one run, that is its own, empty as the root was culled,
-    /// which a scroll that brings the root into reach builds again.
-    pub(crate) fn scroll_patch_note_culled_root(&mut self, mark: CulledMark) {
+    /// Whether the roots of the scroller that is a `div` and is open are kept with the surroundings they are built in: the owner can
+    /// build them ([`Window::set_scroll_patch_builder`]), and this is a frame that is noted.
+    pub(crate) fn scroll_patch_keeps_run_places(&self) -> bool {
+        self.scroll_patch.builder.is_some()
+            && self.next_frame.scroll.open.last().is_some_and(|open| open.div)
+            && self.retained.relocation.is_none()
+            && !self.is_culling()
+    }
+
+    /// A child of the scroller that is a `div` that culling did not leave out is about to be prepainted. `root` says it is a relocatable
+    /// root, whose surroundings are kept for a builder to build it in when its recording runs out of its region.
+    pub(crate) fn scroll_patch_note_kept(&mut self, root: bool) -> ChildMark {
+        let runs = self.next_frame.scroll.runs.len();
+        let surroundings = if root { self.run_surroundings(Place::Prepaint) } else { None };
+        ChildMark(Some(ChildRoot { culled: None, runs, surroundings }))
+    }
+
+    /// The child `mark` is of was prepainted: when it left exactly one run, that is its own (empty if it was culled, as the root was),
+    /// which a scroll builds again where it is.
+    pub(crate) fn scroll_patch_note_child_root(&mut self, mark: ChildMark) {
         let Some(child) = mark.0 else { return };
         let Some(prepaint) = child.surroundings else { return };
         let frame = &mut self.next_frame.scroll;
@@ -479,17 +502,22 @@ impl Window {
             return;
         }
         let run = frame.runs[child.runs].id.clone();
-        if let Some(open) = frame.open.last_mut().filter(|open| open.div)
-            && let Some(culled) = open.culled.get_mut(child.entry)
-        {
-            culled.run = Some(run.clone());
+        if let Some(open) = frame.open.last_mut().filter(|open| open.div) {
+            if let Some(culled) = child.culled.and_then(|entry| open.culled.get_mut(entry)) {
+                culled.run = Some(run.clone());
+            }
             open.places.insert(run, RunPlace { prepaint, paint: None });
         }
     }
 
-    /// The culled root `id` is about to be painted by the box that holds it, which the scroller that paints now keeps the surroundings
+    /// Whether the scroller paints its children now, and so keeps what the roots of a box are painted under.
+    pub(crate) fn scroll_patch_keeps_run_paints(&self) -> bool {
+        self.next_frame.scroll.painting.is_some()
+    }
+
+    /// The root `id` is about to be painted by the box that holds it, which the scroller that paints now keeps the surroundings
     /// of for the root to be built in.
-    pub(crate) fn scroll_patch_note_culled_painted(&mut self, id: &GlobalElementId) {
+    pub(crate) fn scroll_patch_note_run_painted(&mut self, id: &GlobalElementId) {
         let Some(scroller) = self.next_frame.scroll.painting else { return };
         let kept = self.next_frame.scroll.divs.iter().find(|div| div.id == scroller).is_some_and(|div| div.places.contains_key(id));
         if !kept {
@@ -643,18 +671,13 @@ impl Window {
         // A culled root that comes into reach is built where it is, if the owner knows how to build it; any other child that does holds the frame.
         let mut rebuilding = Vec::new();
         for culled in div.culled.iter().filter(|culled| !culled.stays_apart(shift)) {
-            let buildable = culled.run.as_ref().filter(|run| {
-                self.scroll_patch.builder.as_ref().is_some_and(|builder| run.last().is_some_and(|name| builder.knows(name, cx)))
-                    && div.run_surroundings(run).is_some()
-                    && self.div_runs(div.id).any(|(_, held)| held.id == **run && !held.lifted)
-            });
-            match buildable {
+            match culled.run.as_ref().filter(|run| self.run_is_buildable(div, run, cx)) {
                 Some(run) => rebuilding.push(run.clone()),
                 None => held.cause(ScrollPatchCause::Entered),
             }
         }
 
-        let places: Vec<(&ScrollRun, Point<Pixels>, Result<(), ScrollMiss>)> = self
+        let mut places: Vec<(&ScrollRun, Point<Pixels>, Result<(), ScrollMiss>)> = self
             .div_runs(div.id)
             .filter(|(_, run)| !leaving.contains(&run.id) && !rebuilding.contains(&run.id))
             .map(|(_, run)| {
@@ -668,6 +691,19 @@ impl Window {
                 (run, total, place)
             })
             .collect();
+        // A root whose recording does not cover where the scroll puts it, or whose clip is not the one it was recorded under, is built
+        // there, as a row of a list is. A culled one that stays apart is not: it is not in reach, and what it holds is not what is built.
+        let outside: FxHashSet<&GlobalElementId> = places
+            .iter()
+            .filter(|(run, _, place)| {
+                matches!(place, Err(ScrollMiss::Region(_) | ScrollMiss::Clip))
+                    && !div.culled.iter().any(|culled| culled.run.as_ref() == Some(&run.id))
+                    && self.run_is_buildable(div, &run.id, cx)
+            })
+            .map(|(run, ..)| &run.id)
+            .collect();
+        rebuilding.extend(outside.iter().map(|id| (*id).clone()));
+        places.retain(|(run, ..)| !outside.contains(&run.id));
         if places.is_empty() && rebuilding.is_empty() {
             held.cause(ScrollPatchCause::NoRun);
         }
@@ -756,6 +792,14 @@ impl Window {
                 rebuilding,
             }),
         }
+    }
+
+    /// Whether the root `run` of the scroller `div` can be built where it is: the owner knows it, the scroller kept the surroundings it
+    /// is built in, and it is not lifted into a stacking context.
+    fn run_is_buildable(&self, div: &DivFrame, run: &GlobalElementId, cx: &App) -> bool {
+        self.scroll_patch.builder.as_ref().is_some_and(|builder| run.last().is_some_and(|name| builder.knows(name, cx)))
+            && div.run_surroundings(run).is_some()
+            && self.div_runs(div.id).any(|(_, held)| held.id == *run && !held.lifted)
     }
 
     /// Where the owner of each bar of the frame shown puts its thumb at the new position, or what stops it.
@@ -879,9 +923,9 @@ impl Window {
         let offset = prediction.div?;
         let div = self.rendered_frame.scroll.divs.iter_mut().find(|div| div.id == prediction.list)?;
         let shift = prediction.shift;
-        // A root that was built again is not culled any more: it is a run like the others.
+        // A root that was built again is not culled any more: it is a run like the others, and is built again where it is if its recording
+        // runs out, from the surroundings the frame built whole captured.
         div.culled.retain(|culled| culled.run.as_ref().is_none_or(|run| !prediction.rebuilding.contains(run)));
-        div.places.retain(|run, _| !prediction.rebuilding.contains(run));
         // What culling measured the children against moved with the content, which the next scroll is judged from.
         for culled in &mut div.culled {
             for reach in &mut culled.reaches {

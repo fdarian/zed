@@ -880,6 +880,102 @@ fn a_root_that_builds_into_another_layout_declines_the_translate_and_the_frame_i
     assert!(translated == frames[1], "{}", super::retained::first_difference(&translated, &frames[1]));
 }
 
+/// Roots that culling never leaves out, so each stays a run whose recording the scroll can run out of.
+fn uncullable_page() -> Page {
+    let mut page = flow_page();
+    page.culls = false;
+    page
+}
+
+const REGION_WHEELS: [f32; 40] = [25.; 40];
+
+fn region_misses(counters: &crate::ScrollPatchCounters) -> u64 {
+    [ScrollPatchCause::RegionTop, ScrollPatchCause::RegionBottom, ScrollPatchCause::RegionSide]
+        .into_iter()
+        .map(|cause| counters.held_cause(cause))
+        .sum()
+}
+
+#[gpui::test]
+fn a_root_whose_recording_runs_out_holds_the_frame_without_a_builder(cx: &mut TestAppContext) {
+    let (_, counters) = after_wheels(cx, uncullable_page(), true, &REGION_WHEELS);
+    assert!(region_misses(&counters) > 0, "the wheels carry the roots out of their regions: {counters:?}");
+    assert_eq!(counters.runs_rebuilt, 0, "{counters:?}");
+}
+
+#[gpui::test]
+fn a_root_whose_recording_runs_out_is_built_where_it_is_by_the_translate(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, uncullable_page());
+    let translated: Vec<String> = REGION_WHEELS
+        .iter()
+        .map(|by| {
+            fixture.scroll(cx, 10., 12., *by);
+            fixture.with_window(cx, shown)
+        })
+        .collect();
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (40, 40, 0), "{counters:?}");
+    assert_eq!(region_misses(&counters), 0, "{counters:?}");
+    assert!(counters.runs_rebuilt > 0, "{counters:?}");
+    for decline in ScrollApplyDecline::ALL {
+        assert_eq!(counters.apply_declines(decline), 0, "{decline:?}: {counters:?}");
+    }
+    let (built, _) = after_wheels(cx, uncullable_page(), false, &REGION_WHEELS);
+    assert_the_same(&translated, &built, &counters, "roots built when their regions run out");
+}
+
+#[gpui::test]
+fn roots_built_when_their_recordings_run_out_are_the_frames_built_whole_under_the_verifier(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, uncullable_page());
+    fixture.with_window(cx, |window| window.set_retention_verifier(Some(Rc::new(|_| String::new()))));
+    // The verifier has every other frame built whole, so a wheel that runs a root out of its region has to be a long one.
+    for by in [700.; 4] {
+        fixture.scroll(cx, 10., 12., by);
+    }
+    let counters = fixture.counters(cx);
+    fixture.with_window(cx, |window| {
+        assert_eq!(window.retention_mismatches(), &[] as &[String], "{counters:?}");
+        assert!(window.retained_counters().verified >= counters.patched, "every translate was checked");
+    });
+    assert_eq!(region_misses(&counters), 0, "{counters:?}");
+    assert!(counters.runs_rebuilt > 0 && counters.mispredicted == 0, "{counters:?}");
+}
+
+#[gpui::test]
+fn a_root_in_a_box_whose_recording_runs_out_is_built_where_it_is_by_the_translate(cx: &mut TestAppContext) {
+    let page = || {
+        let mut page = column_page();
+        page.culls = false;
+        page
+    };
+    let fixture = Fixture::open_with_builder(cx, page());
+    let translated: Vec<String> = REGION_WHEELS
+        .iter()
+        .map(|by| {
+            fixture.scroll(cx, 10., 12., *by);
+            fixture.with_window(cx, shown)
+        })
+        .collect();
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.patched, counters.mispredicted), (40, 0), "{counters:?}");
+    assert_eq!(region_misses(&counters), 0, "{counters:?}");
+    assert!(counters.runs_rebuilt > 0, "{counters:?}");
+    let (built, _) = after_wheels(cx, page(), false, &REGION_WHEELS);
+    assert_the_same(&translated, &built, &counters, "roots in a box built when their regions run out");
+}
+
+#[gpui::test]
+fn a_root_the_builder_does_not_know_still_holds_the_frame_when_its_recording_runs_out(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, uncullable_page());
+    fixture.with_window(cx, |window| window.set_scroll_patch_builder(Some(Rc::new(PageBuilder { page: uncullable_page(), knows: false, builds: true }))));
+    for by in REGION_WHEELS {
+        fixture.scroll(cx, 10., 12., by);
+    }
+    let counters = fixture.counters(cx);
+    assert!(region_misses(&counters) > 0, "{counters:?}");
+    assert_eq!(counters.runs_rebuilt, 0, "{counters:?}");
+}
+
 #[gpui::test]
 fn a_root_recorded_at_the_edge_of_what_is_kept_is_moved_across_the_clip_and_out_the_other_side(cx: &mut TestAppContext) {
     // A root is kept from the overscan before the clip, which is where it is recorded when it comes in: its region has to cover
