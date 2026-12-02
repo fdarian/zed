@@ -614,6 +614,13 @@ pub(crate) struct RetainedWindow {
     open_paints: Vec<Rc<Origin>>,
     /// How many recordings that were made in a region or hold one were recorded or replayed.
     pub(crate) relocated_inside: u32,
+    /// A scroll patch asks the next retained subtree to be prepainted to build, and not replay, what layout skipped, see
+    /// `Window::prepaint_run_again`. The subtree takes it.
+    pub(crate) build_next_skipped: bool,
+    /// The subtree that took [`Self::build_next_skipped`] is being built, and lays out as a root of its own and does not decline if
+    /// its layout nodes are not the ones it had: it says so in [`Self::rebuild_mismatched`] and is not prepainted.
+    pub(crate) rebuild_in_place: bool,
+    pub(crate) rebuild_mismatched: bool,
 }
 
 /// What a build of a subtree by a pass that only lays out has noted so far, for the layout record

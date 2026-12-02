@@ -639,6 +639,7 @@ impl Window {
         part: &RowPart,
         by_id: Option<&FxHashMap<HitboxId, usize>>,
         runs: RunEdit,
+        rebuilt: bool,
     ) -> Option<Splice> {
         if !self.frame_holds_hitboxes(&part.id, &part.prepaint, &part.paint, &part.hitboxes.hitboxes, &part.tab_stops, by_id) {
             return None;
@@ -669,12 +670,26 @@ impl Window {
             pre_start..pre_end,
             paint_start..paint_end,
             part.hitboxes.hitboxes.iter().map(|hitbox| hitbox.id).collect(),
-            false,
+            rebuilt,
             Some(runs),
             None,
         );
         splice.hitboxes_by_id = by_id.is_some();
         Some(splice)
+    }
+
+    /// The splice that takes out the root `part` is the recording of, a child in the flow of a `div` scroller that is built
+    /// again in its place (its recording is the one the build leaves, so the states it holds are kept), and where the root that is
+    /// built is put: the place the old one began at, as a row of a list that is built again is. `None` if the frame does not hold
+    /// what the root recorded where it recorded it.
+    pub(super) fn plan_root_replacement(&self, part: &RowPart, runs: RunEdit) -> Option<(Splice, EntryPoint)> {
+        let removal = self.plan_root_removal(part, None, runs, true)?;
+        let at = EntryPoint {
+            prepaint: removal.prepaint.start.positions(),
+            paint: removal.paint.start.positions(),
+            dispatch_parent: removal.nodes_parent,
+        };
+        Some((removal, at))
     }
 
     /// Where roots that come in beside the root `part` is the recording of are put, when a stacking context holds it (`by_id`

@@ -1102,7 +1102,15 @@ impl Retained {
         window: &mut Window,
         cx: &mut App,
     ) -> RetainedPrepaint {
+        let build_skipped = std::mem::take(&mut window.retained.build_next_skipped);
         match std::mem::replace(request_layout, RetainedLayout::Handed) {
+            // The recording of a root that was culled was made under an empty mask, which a replay puts back wherever the root is.
+            RetainedLayout::Skipped if build_skipped => {
+                let root = self.root(global_id, window);
+                let key = window.replay_key(bounds, root);
+                window.retained.rebuild_in_place = true;
+                self.build_skipped(global_id, bounds, key, SkipBasis::Recorded, window, cx)
+            }
             RetainedLayout::Skipped if window.is_layout_pass() => {
                 self.prepaint_skipped_without_recording(global_id, bounds, window, cx)
             }
@@ -1585,6 +1593,7 @@ impl Retained {
         cx: &mut App,
     ) -> RetainedPrepaint {
         let lift_z = self.lift_z;
+        let in_place = std::mem::take(&mut window.retained.rebuild_in_place);
         let (root, owner) = window.with_element_state(global_id, |state: Option<RetainedState>, _| {
             let state = state.expect("a skipped subtree has its state");
             let root = match basis {
@@ -1638,6 +1647,12 @@ impl Retained {
                 state.layout = None;
                 ((), state)
             });
+            // A scroll patch that builds the subtree where it is has no layout of its own to run: it declines, and the frame built
+            // whole lays the subtree out.
+            if in_place {
+                window.retained.rebuild_mismatched = true;
+                return RetainedPrepaint::Built { element, record: false, relocation: None };
+            }
             // The nodes the build asked for are not the ones layout has results for. The subtree
             // is laid out where it is, as a root of its own, as a cached view is.
             window.detach_layout_for_relayout(built_root);

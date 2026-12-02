@@ -8,6 +8,13 @@
 //! is a hitbox of a plain element that moves with it, and every child that was culled stays culled where the move puts
 //! it: anything else needs a build, and the frame is built whole (the causes under
 //! [`ScrollPatchReason::NotRelocatable`]).
+//!
+//! **A culled root that comes into reach.** A child that is a relocatable root and was culled has a run with nothing in it
+//! ([`Culled::run`]). When a scroll puts it where culling would keep it, and the owner says how to build roots
+//! ([`Window::set_scroll_patch_builder`]), the root is built again at the box it has, under the surroundings the scroller left
+//! ([`DivFrame::prepaint`] and [`DivFrame::paint`]), and put in the place of the empty run, as a row of a list that is built again
+//! is (`Window::build_run_again`). A child that is not a root, or has no builder, holds the frame as before
+//! ([`ScrollPatchCause::Entered`]).
 
 use std::cell::RefCell;
 
@@ -53,11 +60,13 @@ pub(crate) struct DivMark {
     hitboxes: usize,
     stickies: u32,
     escapes: u32,
+    surroundings: Option<Rc<RowSurroundings>>,
 }
 
 pub(crate) struct DivPaint {
     id: ScrollerId,
     start: usize,
+    surroundings: Option<Rc<RowSurroundings>>,
 }
 
 /// What the content of a scroller painted that no root holds.
@@ -110,6 +119,8 @@ pub(super) struct Culled {
     /// Where culling looked for the child, in window space, and the clip it compared them with.
     reaches: Vec<Bounds<Pixels>>,
     mask: Bounds<Pixels>,
+    /// The root of the child, when the child is a relocatable root and is the one run that its culled prepaint left.
+    run: Option<GlobalElementId>,
 }
 
 impl Culled {
@@ -141,6 +152,9 @@ impl CullTrace {
     }
 }
 
+/// Which child culling just left out, see [`Window::scroll_patch_note_culled`].
+pub(crate) struct CulledMark(Option<(usize, usize)>);
+
 /// A scroller that is a `div` as the frame shown has it.
 pub(crate) struct DivFrame {
     pub(super) id: ScrollerId,
@@ -149,6 +163,12 @@ pub(crate) struct DivFrame {
     translated: Option<ScrollTranslated>,
     /// The offset the content was built at, as prepaint left it.
     scrolled: Point<Pixels>,
+    /// Where the children were prepainted and painted, for a root that comes into reach to be built there. `None` when no builder was
+    /// installed ([`Window::set_scroll_patch_builder`]) or the scroller's mask was empty.
+    prepaint: Option<Rc<RowSurroundings>>,
+    paint: Option<Rc<RowSurroundings>>,
+    /// The offset `prepaint` was captured at, which the element offset in it is of.
+    captured_at: Point<Pixels>,
     /// The element offset around the scroller and the origin phase around its children, which with the scroll offset put the boxes of
     /// layout where the window has them (`Window::layout_unsnapped_bounds`).
     outer: Point<Pixels>,
@@ -237,6 +257,7 @@ impl Window {
             hitboxes: self.next_frame.hitboxes.len(),
             stickies: self.retained.sticky.get(),
             escapes: self.escapes_prepainted(),
+            surroundings: self.scroll_patch.builder.as_ref().and_then(|_| self.capture_row_surroundings()),
         };
         let frame = &mut self.next_frame.scroll;
         match frame.open.last() {
@@ -303,6 +324,9 @@ impl Window {
             phase,
             place,
             clip,
+            prepaint: mark.surroundings,
+            paint: None,
+            captured_at: scrolled,
             culled: open.culled,
             unrooted,
             ops: 0..0,
@@ -342,14 +366,18 @@ impl Window {
 
     /// The scroller begins to paint its children, which its frame (left by prepaint) holds the operations of.
     pub(crate) fn scroll_patch_begin_div_paint(&self, id: ScrollerId) -> Option<DivPaint> {
-        (self.scroll_patch_records() && self.next_frame.scroll.divs.iter().any(|div| div.id == id))
-            .then(|| DivPaint { id, start: self.next_frame.scene.len() })
+        (self.scroll_patch_records() && self.next_frame.scroll.divs.iter().any(|div| div.id == id)).then(|| DivPaint {
+            id,
+            start: self.next_frame.scene.len(),
+            surroundings: self.scroll_patch.builder.as_ref().and_then(|_| self.capture_row_surroundings()),
+        })
     }
 
     pub(crate) fn scroll_patch_end_div_paint(&mut self, paint: DivPaint) {
         let end = self.next_frame.scene.len();
         if let Some(div) = self.next_frame.scroll.divs.iter_mut().find(|div| div.id == paint.id) {
             div.ops = paint.start..end;
+            div.paint = paint.surroundings;
         }
     }
 
@@ -396,16 +424,38 @@ impl Window {
         }
     }
 
-    /// The child just tested was culled: where culling looked for it is what the scroller keeps of it.
-    pub(crate) fn scroll_patch_note_culled(&mut self) {
+    /// The child just tested was culled: where culling looked for it is what the scroller keeps of it. The child is prepainted next,
+    /// and [`Window::scroll_patch_note_culled_root`] is told what came of it.
+    pub(crate) fn scroll_patch_note_culled(&mut self) -> CulledMark {
         let frame = &mut self.next_frame.scroll;
         if frame.cull.reaches.is_empty() || self.retained.relocation.is_some() {
-            return;
+            return CulledMark(None);
         }
         let reaches = mem::take(&mut frame.cull.reaches);
         let mask = frame.cull.mask;
-        if let Some(open) = frame.open.last_mut().filter(|open| open.div) {
-            open.culled.push(Culled { reaches, mask });
+        let runs = frame.runs.len();
+        match frame.open.last_mut().filter(|open| open.div) {
+            Some(open) => {
+                open.culled.push(Culled { reaches, mask, run: None });
+                CulledMark(Some((open.culled.len() - 1, runs)))
+            }
+            None => CulledMark(None),
+        }
+    }
+
+    /// The culled child `mark` is of was prepainted, and `is_root` says it is a relocatable root: when it left exactly one run, that
+    /// is its own, empty as the root was culled, which a scroll that brings the root into reach builds again.
+    pub(crate) fn scroll_patch_note_culled_root(&mut self, mark: CulledMark, is_root: bool) {
+        let Some((culled, runs)) = mark.0 else { return };
+        let frame = &mut self.next_frame.scroll;
+        if !is_root || frame.runs.len() != runs + 1 {
+            return;
+        }
+        let run = frame.runs[runs].id.clone();
+        if let Some(open) = frame.open.last_mut().filter(|open| open.div)
+            && let Some(culled) = open.culled.get_mut(culled)
+        {
+            culled.run = Some(run);
         }
     }
 
@@ -534,9 +584,24 @@ impl Window {
         let (now, before) = (snap_scroll_offset(offset, self.scale_factor), snap_scroll_offset(div.scrolled, self.scale_factor));
         let shift = now - before;
 
+        // A culled root that comes into reach is built where it is, if the owner can build it; any other child that does holds the frame.
+        let mut rebuilding = Vec::new();
+        for culled in div.culled.iter().filter(|culled| !culled.stays_apart(shift)) {
+            let buildable = culled.run.as_ref().filter(|run| {
+                self.scroll_patch.builder.is_some()
+                    && div.prepaint.is_some()
+                    && div.paint.is_some()
+                    && self.div_runs(div.id).any(|(_, held)| held.id == **run && !held.lifted)
+            });
+            match buildable {
+                Some(run) => rebuilding.push(run.clone()),
+                None => held.cause(ScrollPatchCause::Entered),
+            }
+        }
+
         let places: Vec<(&ScrollRun, Point<Pixels>, Result<(), ScrollMiss>)> = self
             .div_runs(div.id)
-            .filter(|(_, run)| !leaving.contains(&run.id))
+            .filter(|(_, run)| !leaving.contains(&run.id) && !rebuilding.contains(&run.id))
             .map(|(_, run)| {
                 let total = run.delta + shift;
                 let place = self
@@ -548,7 +613,7 @@ impl Window {
                 (run, total, place)
             })
             .collect();
-        if places.is_empty() {
+        if places.is_empty() && rebuilding.is_empty() {
             held.cause(ScrollPatchCause::NoRun);
         }
         for (_, _, place) in &places {
@@ -565,9 +630,6 @@ impl Window {
         }
         if let Some(blocked) = div.blocked {
             held.cause(blocked);
-        }
-        if div.culled.iter().any(|culled| !culled.stays_apart(shift)) {
-            held.cause(ScrollPatchCause::Entered);
         }
 
         // Whatever the content painted that no root holds has to move with it, and only a hitbox of a plain
@@ -636,6 +698,7 @@ impl Window {
                 div: Some(offset),
                 entering,
                 leaving,
+                rebuilding,
             }),
         }
     }
@@ -686,14 +749,38 @@ impl Window {
                     .flatten()
                     .ok_or(ScrollApplyDecline::Row)?;
                 let edit = RunEdit { from: index, removed: 1, added: Vec::new(), by_position: true };
-                let removal = self.plan_root_removal(&part, run.lifted.then_some(&places), edit).ok_or(ScrollApplyDecline::Splice)?;
+                let removal = self.plan_root_removal(&part, run.lifted.then_some(&places), edit, false).ok_or(ScrollApplyDecline::Splice)?;
                 membership.removals.push(removal);
                 membership.removed += 1;
                 continue;
             }
+            if prediction.rebuilding.contains(&run.id) {
+                let part = self
+                    .peek_element_state(&run.id, |state: &RetainedState| state.frame_part(self))
+                    .flatten()
+                    .ok_or(ScrollApplyDecline::Row)?;
+                let edit = RunEdit { from: index, removed: 1, added: Vec::new(), by_position: true };
+                let (removal, at) = self.plan_root_replacement(&part, edit).ok_or(ScrollApplyDecline::Splice)?;
+                let (prepaint, paint) = div.prepaint.clone().zip(div.paint.clone()).ok_or(ScrollApplyDecline::Row)?;
+                membership.removals.push(removal);
+                membership.rebuilding.push(RunAgain {
+                    div: div.id,
+                    index,
+                    id: run.id.clone(),
+                    row: run.row,
+                    at,
+                    prepaint,
+                    paint,
+                    // The offset the scroller's surroundings were captured at is not the one it has now when earlier translates moved it.
+                    moved_by: snap_scroll_offset(prediction.div.ok_or(ScrollApplyDecline::Runs)?, self.scale_factor)
+                        - snap_scroll_offset(div.captured_at, self.scale_factor),
+                });
+                membership.runs_rebuilt += 1;
+                continue;
+            }
             moves.push(self.plan_run_move(index, run, prediction.shift, Some(&places))?);
         }
-        if moves.is_empty() {
+        if moves.is_empty() && membership.rebuilding.is_empty() {
             return Err(ScrollApplyDecline::Runs);
         }
         for (group, entering) in prediction.entering.iter().enumerate() {
@@ -754,6 +841,8 @@ impl Window {
         let offset = prediction.div?;
         let div = self.rendered_frame.scroll.divs.iter_mut().find(|div| div.id == prediction.list)?;
         let shift = prediction.shift;
+        // A root that was built again is not culled any more: it is a run like the others.
+        div.culled.retain(|culled| culled.run.as_ref().is_none_or(|run| !prediction.rebuilding.contains(run)));
         // What culling measured the children against moved with the content, which the next scroll is judged from.
         for culled in &mut div.culled {
             for reach in &mut culled.reaches {
@@ -774,12 +863,13 @@ impl Window {
     pub(super) fn div_prediction_held(&self, prediction: &Prediction) -> bool {
         let built = &self.rendered_frame.scroll;
         built.divs.iter().any(|div| div.id == prediction.list)
-            && built.runs_of(prediction.list).count() == prediction.deltas.len()
+            && built.runs_of(prediction.list).count() == prediction.deltas.len() + prediction.rebuilding.len()
             && built.runs_of(prediction.list).all(|run| {
-                run.replayed
-                    && prediction.deltas.iter().any(|(id, delta)| {
-                        *id == run.id && (delta.x - run.delta.x).abs() < px(0.01) && (delta.y - run.delta.y).abs() < px(0.01)
-                    })
+                prediction.rebuilding.contains(&run.id)
+                    || (run.replayed
+                        && prediction.deltas.iter().any(|(id, delta)| {
+                            *id == run.id && (delta.x - run.delta.x).abs() < px(0.01) && (delta.y - run.delta.y).abs() < px(0.01)
+                        }))
             })
     }
 }

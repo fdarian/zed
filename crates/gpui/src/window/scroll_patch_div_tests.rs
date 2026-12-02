@@ -403,13 +403,30 @@ impl Fixture {
     }
 
     fn open(cx: &mut TestAppContext, page: Page) -> Self {
+        Self::open_building(cx, page, false)
+    }
+
+    /// `open`, with the owner able to build the root of any row from its id, as the scroller records its surroundings for that before
+    /// the first frame.
+    fn open_with_builder(cx: &mut TestAppContext, page: Page) -> Self {
+        Self::open_building(cx, page, true)
+    }
+
+    fn open_building(cx: &mut TestAppContext, page: Page, builds: bool) -> Self {
         let view = page.clone();
+        let builder = page.clone();
         let window = cx.open_window(size(px(400.), px(300.)), move |_, _| view);
         let window = AnyWindowHandle::from(window);
         cx.update_window(window, |_, window, _| {
             window.set_dom_hit_testing(true);
             window.set_scroll_patch(true);
             window.set_scroll_patch_gate(Some(Rc::new(|_, _, _| None)));
+            if builds {
+                window.set_scroll_patch_builder(Some(Rc::new(move |id, _, _| match id {
+                    ElementId::NamedInteger(name, ix) if name == "row" => Some(builder.row(*ix as usize)),
+                    _ => None,
+                })));
+            }
         })
         .unwrap();
         let fixture = Self { window, page };
@@ -616,7 +633,7 @@ fn a_translate_of_a_scroller_is_the_frame_built_whole(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn a_culled_root_that_comes_into_reach_is_built(cx: &mut TestAppContext) {
+fn a_culled_root_that_comes_into_reach_holds_the_frame_without_a_builder(cx: &mut TestAppContext) {
     let flow = || {
         let mut page = Page::standard();
         page.spacer = false;
@@ -630,12 +647,144 @@ fn a_culled_root_that_comes_into_reach_is_built(cx: &mut TestAppContext) {
     assert_eq!((counters.frames, counters.eligible, counters.patched), (2, 1, 1), "{counters:?}");
     assert_eq!(counters.reasons(ScrollPatchReason::NotRelocatable), 1, "{counters:?}");
     assert_eq!(counters.held_cause(ScrollPatchCause::Entered), 1, "{counters:?}");
+    assert_eq!(counters.runs_rebuilt, 0, "{counters:?}");
     // The frame built whole is what the control builds.
     let (translated, built) = (fixture.with_window(cx, shown), {
         let (frames, _) = after_wheels(cx, flow(), false, &[5., 10.]);
         frames[1].clone()
     });
     assert!(translated == built, "{}", super::retained::first_difference(&translated, &built));
+}
+
+fn flow_page() -> Page {
+    let mut page = Page::standard();
+    page.spacer = false;
+    page
+}
+
+#[gpui::test]
+fn a_culled_root_that_comes_into_reach_is_built_where_it_is_by_the_translate(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, flow_page());
+    fixture.scroll(cx, 10., 12., 5.);
+    fixture.scroll(cx, 10., 12., 10.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.eligible, counters.patched, counters.mispredicted), (2, 2, 2, 0), "{counters:?}");
+    assert_eq!(counters.held_cause(ScrollPatchCause::Entered), 0, "{counters:?}");
+    assert_eq!(counters.reasons(ScrollPatchReason::NotRelocatable), 0, "{counters:?}");
+    assert_eq!(counters.runs_rebuilt, 1, "{counters:?}");
+    for decline in ScrollApplyDecline::ALL {
+        assert_eq!(counters.apply_declines(decline), 0, "{decline:?}: {counters:?}");
+    }
+    let translated = fixture.with_window(cx, shown);
+    let (frames, _) = after_wheels(cx, flow_page(), false, &[5., 10.]);
+    assert!(translated == frames[1], "{}", super::retained::first_difference(&translated, &frames[1]));
+}
+
+#[gpui::test]
+fn roots_built_by_translates_are_the_frames_built_whole_and_the_next_translate_moves_them(cx: &mut TestAppContext) {
+    // Down and up by fractions of a row: roots come into reach and go out of it again, the ones that came in are moved as any other
+    // root, and one that has gone out of reach is culled when a frame is built whole. Each frame is compared with the frame built
+    // whole by the verifier, and with the one a window that never translates shows.
+    let wheels = [5., 5., 7., 3., 9., 11., 4., -3., -4., -6., -2., 2., -9., 12., 12., 12., -1., -1., -2., 20., 25., -20.];
+    let variants: [(&str, fn(&mut Page)); 3] = [
+        ("roots in the flow", |_| {}),
+        ("roots in the flow with no hitbox", |page| page.hitboxes = false),
+        ("roots in the flow and patchable", |page| page.patchable = true),
+    ];
+    for (what, vary) in variants {
+        let page = || {
+            let mut page = flow_page();
+            vary(&mut page);
+            page
+        };
+        let fixture = Fixture::open_with_builder(cx, page());
+        fixture.with_window(cx, |window| window.set_retention_verifier(Some(Rc::new(|_| String::new()))));
+        let translated: Vec<String> = wheels
+            .iter()
+            .map(|by| {
+                fixture.scroll(cx, 10., 12., *by);
+                fixture.with_window(cx, shown)
+            })
+            .collect();
+        let counters = fixture.counters(cx);
+        fixture.with_window(cx, |window| {
+            assert_eq!(window.retention_mismatches(), &[] as &[String], "{what}: {counters:?}");
+            assert!(window.retained_counters().verified >= counters.patched, "{what}: every translate was checked");
+        });
+        assert!(counters.runs_rebuilt >= 3, "{what}: {counters:?}");
+        assert_eq!(counters.mispredicted, 0, "{what}: {counters:?}");
+        assert_eq!(counters.held_cause(ScrollPatchCause::Entered), 0, "{what}: {counters:?}");
+        let (built, _) = after_wheels(cx, page(), false, &wheels);
+        assert_the_same(&translated, &built, &counters, what);
+    }
+}
+
+#[gpui::test]
+fn a_root_built_by_a_translate_is_hit_where_it_is(cx: &mut TestAppContext) {
+    // The seventh row is built by the second wheel, 195 from the top of the scroller, and the pointer waits at 92: the wheels after
+    // that move it up under the pointer, which is over it at 85 to 100 (at an offset of 125) and hits it there, as it hits the root that
+    // the frame built whole has there.
+    let wheels = [5., 10., 25., 25., 25., 25., 10.];
+    let run = |cx: &mut TestAppContext, patch: bool| {
+        let fixture = Fixture::open_with_builder(cx, flow_page());
+        fixture.with_window(cx, |window| window.set_scroll_patch(patch));
+        fixture.point_at(cx, 10., 92.);
+        let frames: Vec<String> = wheels
+            .iter()
+            .map(|by| {
+                fixture.scroll(cx, 10., 92., *by);
+                fixture.with_window(cx, shown)
+            })
+            .collect();
+        (frames, fixture.counters(cx))
+    };
+    let (translated, counters) = run(cx, true);
+    let (built, _) = run(cx, false);
+    assert_eq!((counters.patched, counters.mispredicted), (wheels.len() as u64, 0), "{counters:?}");
+    assert!(counters.runs_rebuilt >= 1, "{counters:?}");
+    let last = translated.last().expect("a frame");
+    assert!(last.contains("over") && last.contains("NamedInteger(\"row\", 6)"), "the pointer is over the root that was built: {last}");
+    assert_the_same(&translated, &built, &counters, "the pointer over a root a translate built");
+}
+
+#[gpui::test]
+fn a_builder_with_no_root_for_the_id_declines_the_translate_and_the_frame_is_built_whole(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, flow_page());
+    fixture.with_window(cx, |window| window.set_scroll_patch_builder(Some(Rc::new(|_, _, _| None))));
+    fixture.scroll(cx, 10., 12., 5.);
+    fixture.scroll(cx, 10., 12., 10.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.eligible, counters.patched, counters.runs_rebuilt), (2, 1, 0), "{counters:?}");
+    assert_eq!(counters.held_cause(ScrollPatchCause::Entered), 0, "a builder that is installed is asked: {counters:?}");
+    assert_eq!(counters.apply_declines(ScrollApplyDecline::Row), 1, "{counters:?}");
+    let (frames, _) = after_wheels(cx, flow_page(), false, &[5., 10.]);
+    let translated = fixture.with_window(cx, shown);
+    assert!(translated == frames[1], "{}", super::retained::first_difference(&translated, &frames[1]));
+}
+
+#[gpui::test]
+fn a_root_that_builds_into_another_layout_declines_the_translate_and_the_frame_is_built_whole(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, flow_page());
+    // The owner builds the row a pixel shorter than the frame built it: its layout is not the one the node has.
+    let other = {
+        let mut page = fixture.page.clone();
+        page.dividers = true;
+        page
+    };
+    fixture.with_window(cx, move |window| {
+        window.set_scroll_patch_builder(Some(Rc::new(move |id, _, _| match id {
+            ElementId::NamedInteger(name, ix) if name == "row" => Some(other.row(*ix as usize)),
+            _ => None,
+        })));
+    });
+    fixture.scroll(cx, 10., 12., 5.);
+    fixture.scroll(cx, 10., 12., 10.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.eligible, counters.patched, counters.runs_rebuilt), (2, 1, 0), "{counters:?}");
+    assert_eq!(counters.apply_declines(ScrollApplyDecline::Height), 1, "{counters:?}");
+    let (frames, _) = after_wheels(cx, flow_page(), false, &[5., 10.]);
+    let translated = fixture.with_window(cx, shown);
+    assert!(translated == frames[1], "{}", super::retained::first_difference(&translated, &frames[1]));
 }
 
 #[gpui::test]

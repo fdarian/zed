@@ -2176,8 +2176,10 @@ fn prepaint_unlifted_child(
     {
         let bounds = window.layout_bounds(layout_id);
         if window.lies_outside_the_mask(layout_id, bounds, outset) {
-            window.scroll_patch_note_culled();
+            let culled = window.scroll_patch_note_culled();
+            let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
             child.prepaint_culled(window, cx);
+            window.scroll_patch_note_culled_root(culled, is_root);
             return;
         }
     }

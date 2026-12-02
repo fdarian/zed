@@ -22,6 +22,11 @@ impl ScrollSource {
 }
 
 impl RetainedState {
+    /// The layout node of the root, which a scroll patch that builds the root where it is lays it out onto.
+    pub(crate) fn layout_root(&self) -> LayoutId {
+        self.root
+    }
+
     /// How far from its recording the root was last put, if it has one.
     pub(crate) fn placed_by(&self) -> Option<Point<Pixels>> {
         self.recorded.as_ref().map(|recorded| recorded.delta)
