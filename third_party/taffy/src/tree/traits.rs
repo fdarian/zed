@@ -336,6 +336,15 @@ pub trait LayoutTableContainer: LayoutPartialTree {
     /// Get the styles of a node below the table: a child, a child of a row group or row, or a child of a column group
     fn get_table_item_style(&self, node_id: NodeId) -> Self::TableItemStyle<'_>;
 
+    /// A row group or row the table laid out itself, with no algorithm run for it of its own, has the size given: the
+    /// node holds a layout result (see `TaffyTree::dirty`) until a change below it clears it, as the node of any other
+    /// box does. Nothing asks such a node for a layout, so this stores no answer anyone reads.
+    ///
+    /// Implementing this method is optional.
+    ///
+    /// fdarian fork patch: table rows as retained roots.
+    fn set_plain_layout_done(&mut self, _node_id: NodeId, _size: Size<f32>) {}
+
     /// Set the node's detailed table information: where the grid lines are
     ///
     /// Implementing this method is optional.
