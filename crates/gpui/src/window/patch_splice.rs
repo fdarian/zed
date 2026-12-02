@@ -633,7 +633,8 @@ impl Window {
     /// The splice that takes the root `part` is the recording of out of the frame, a child of a `div` scroller that left
     /// the tree, and puts nothing in its place: `runs` takes its run out. `by_id` is given for a root that a stacking context
     /// lifted (the places of the hitboxes of the frame): what it prepainted is where its recording says, but its hitboxes are
-    /// where the context put them. `None` if the frame does not hold what the root recorded where it recorded it.
+    /// where the context put them. `rebuilt` says another splice of the batch records the root again, whose recording is kept. `None`
+    /// if the frame does not hold what the root recorded where it recorded it.
     pub(super) fn plan_root_removal(
         &self,
         part: &RowPart,
