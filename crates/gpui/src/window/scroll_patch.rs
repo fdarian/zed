@@ -74,9 +74,11 @@ use crate::scene::{Extent, PaintOperation, RecordedReach, ReplayClip, Translated
 use crate::scroll_routing::ScrollerId;
 pub(crate) use crate::taffy::ScrollerPlace;
 use crate::{DefiniteLength, ListState};
+use rebuild::RunAgain;
 use shift::ShiftPlan;
 
 mod div;
+mod rebuild;
 mod shift;
 
 pub(crate) use div::{DivFrame, DivScroll};
@@ -626,6 +628,8 @@ struct OpenList {
     anchored: bool,
     /// The children of a scroller that culling left out.
     culled: Vec<div::Culled>,
+    /// Where the culled roots among them are prepainted.
+    places: FxHashMap<GlobalElementId, div::RunPlace>,
     /// The hitboxes of the children that are lifted and are not roots.
     lifted_hitboxes: Vec<HitboxId>,
 }
@@ -658,6 +662,10 @@ pub(crate) struct ScrollFrame {
     row: Option<usize>,
     /// What culling tested for the child it last culled, see [`Window::scroll_patch_note_culled`].
     cull: div::CullTrace,
+    /// The surroundings of the box whose culled roots were last prepainted and painted, which the roots of one box share
+    /// ([`Window::scroll_patch_note_culled_painted`]), and the scroller that is painting its children.
+    run_places: [Option<(DispatchNodeId, Rc<RowSurroundings>)>; 2],
+    painting: Option<ScrollerId>,
     /// Where in `runs` the paint of the roots is.
     painted: usize,
     viewport: Size<Pixels>,
@@ -675,6 +683,8 @@ impl ScrollFrame {
         self.row = None;
         self.painted = 0;
         self.cull.reset();
+        self.run_places = Default::default();
+        self.painting = None;
     }
 
     /// Moves the places in the vectors of the frame that the runs hold, after a patch put other items in
@@ -1121,7 +1131,17 @@ impl ScrollEntered {
 pub(crate) type ScrollPatchSettled = Rc<dyn Fn(&mut Window, &mut App, crate::ScrollKey)>;
 pub(crate) type ScrollPatchRegistries = Rc<dyn Fn(&Window) -> String>;
 pub(crate) type ScrollPatchRunning = Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>;
-pub(crate) type ScrollPatchBuilder = Rc<dyn Fn(&ElementId, &mut Window, &mut App) -> Option<AnyElement>>;
+
+/// What the owner of a window gives it to build the retained roots of a `div` scroller where they are, see
+/// [`Window::set_scroll_patch_builder`].
+pub trait ScrollPatchBuilder {
+    /// Whether [`Self::build`] has an element for the root `id`. Asked when a scroll is classified, before anything is built: a culled
+    /// root that comes into reach and the owner does not know holds the frame whole ([`ScrollPatchCause::Entered`]) at no cost.
+    fn knows(&self, id: &ElementId, cx: &App) -> bool;
+
+    /// The element for the root `id`, as its tree has it now; `None` if the owner cannot build it after all, which declines the translate.
+    fn build(&self, id: &ElementId, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
+}
 
 #[derive(Default)]
 pub(crate) struct ScrollPatchWindow {
@@ -1135,7 +1155,7 @@ pub(crate) struct ScrollPatchWindow {
     gate: Option<ScrollPatchGate>,
     removals: Option<ScrollPatchRemovals>,
     running: Option<ScrollPatchRunning>,
-    builder: Option<ScrollPatchBuilder>,
+    builder: Option<Rc<dyn ScrollPatchBuilder>>,
     /// The rows being built are built to be measured and not painted ([`Window::is_measuring_rows`]).
     measuring_rows: bool,
     predicted: Option<Prediction>,
@@ -1201,11 +1221,13 @@ impl Window {
     /// so that a frame that moves the content of the scroller can build a root that the scroll brings into reach after culling left it
     /// out, instead of being built whole ([`ScrollPatchCause::Entered`]). The root is built at the box layout has for it: the
     /// element is asked to lay out onto the node the root has (a build that asks for another node or another layout declines the
-    /// translate, [`ScrollApplyDecline::Height`]), is prepainted and painted in the surroundings the scroller left, and is
-    /// recorded as it is when a frame built whole builds it. The owner promises that what it builds is what the frame would build for
-    /// the same id, which the scroll did not touch. `None` for an id it cannot build holds the frame. The scroller records its
-    /// surroundings only while a builder is installed, so one installed after a frame is built has no effect until the next.
-    pub fn set_scroll_patch_builder(&mut self, builder: Option<Rc<dyn Fn(&ElementId, &mut Window, &mut App) -> Option<AnyElement>>>) {
+    /// translate, [`ScrollApplyDecline::Height`]), is prepainted and painted in the surroundings of the box that held the root, which
+    /// the scroller captured at the root when it left it out (the root need not be a child of the scroller), and is recorded as it is
+    /// when a frame built whole builds it. The owner promises that what it builds is what the frame would build for the same id, which
+    /// the scroll did not touch. A root the builder does not [know](ScrollPatchBuilder::knows) holds the frame; one it cannot
+    /// build after all declines the translate. Surroundings are captured only while a builder is installed, so one installed after a
+    /// frame is built has no effect until the next.
+    pub fn set_scroll_patch_builder(&mut self, builder: Option<Rc<dyn ScrollPatchBuilder>>) {
         self.scroll_patch.builder = builder;
     }
 
@@ -1284,7 +1306,7 @@ impl Window {
             Some(open) if open.id == id => frame.runs.truncate(open.start),
             _ => {
                 frame.mark_nested();
-                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, clipped: false, anchored: false, culled: Vec::new(), lifted_hitboxes: Vec::new() })
+                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, clipped: false, anchored: false, culled: Vec::new(), places: FxHashMap::default(), lifted_hitboxes: Vec::new() })
             }
         }
     }
@@ -1347,7 +1369,7 @@ impl Window {
     pub(crate) fn scroll_patch_begin_entering(&mut self, div: ScrollerId) {
         let frame = &mut self.next_frame.scroll;
         let start = frame.runs.len();
-        frame.open.push(OpenList { id: div, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
+        frame.open.push(OpenList { id: div, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), places: FxHashMap::default(), lifted_hitboxes: Vec::new() });
     }
 
     /// The runs of the children the scratch frame prepainted for a `div` scroller.
@@ -1985,21 +2007,6 @@ struct EnterIn {
     offset: Rc<RefCell<Point<Pixels>>>,
 }
 
-/// A culled root of a `div` scroller that is built again where it is, and where the frame shown has it.
-struct RunAgain {
-    div: ScrollerId,
-    /// The run among those of the frame shown, and the root and row it is.
-    index: usize,
-    id: GlobalElementId,
-    row: usize,
-    /// Where the frame shown has what the root left, which what it is built into is put in the place of.
-    at: EntryPoint,
-    prepaint: Rc<RowSurroundings>,
-    paint: Rc<RowSurroundings>,
-    /// How far the scroller has been moved since it captured `prepaint`.
-    moved_by: Point<Pixels>,
-}
-
 /// What the scratch frame left for rows that come in.
 struct RowsBuilt {
     /// The node the roots of a patch hang off, when it is not the one of the list.
@@ -2476,140 +2483,6 @@ impl Window {
         self.a11y.resume(scratch.a11y_was_active);
         self.draw_pass = outside_pass;
         built
-    }
-
-    /// Builds the culled root of a `div` scroller that the scroll puts into reach, where the frame shown has it: the root is
-    /// requested to lay out onto the node it has, prepainted in the surroundings the scroller left with the offset the scroll gives
-    /// it, built and recorded as a frame built whole builds it (and not replayed from the recording of a root that was culled), and
-    /// painted; then what it left is taken out for the splice that puts it in the place of the run it replaces. Nothing of the frame
-    /// shown is written.
-    fn build_run_again(&mut self, prediction: &Prediction, group: RunAgain, cx: &mut App) -> Result<RowsBuilt, ScrollApplyDecline> {
-        debug_assert!(prediction.div.is_some(), "only the translate of a `div` builds its roots again");
-        self.requested_autoscroll = None;
-        let outside_pass = mem::replace(&mut self.draw_pass, 1);
-        let scratch = self.begin_scratch(cx);
-        let callbacks_from = self.next_frame_callbacks.borrow().len();
-        let built = self.build_run_again_in(&group, cx);
-        let serial = self.building_serial();
-        crate::view::remap_cached_views(&mut self.element_states, serial, &mut |_, _| false);
-        if built.is_err() {
-            let recordings = mem::take(&mut self.next_frame.retained_recordings);
-            self.forget_recordings(recordings);
-        }
-        let callbacks = callbacks_from..self.next_frame_callbacks.borrow().len();
-        self.forget_frame_callbacks(&[callbacks]);
-        self.clear_scratch_pass(scratch.layouts, cx, false);
-        self.a11y.resume(scratch.a11y_was_active);
-        self.draw_pass = outside_pass;
-        built
-    }
-
-    fn build_run_again_in(&mut self, group: &RunAgain, cx: &mut App) -> Result<RowsBuilt, ScrollApplyDecline> {
-        debug_assert!(!self.a11y.is_active(), "the roots are built in a scratch frame, which the accessibility tree is suspended in");
-        let builder = self.scroll_patch.builder.clone().ok_or(ScrollApplyDecline::Row)?;
-        let prepaint_start = self.prepaint_index();
-        let saved = self.enter_surroundings_in(group.prepaint.layout_scope, &group.prepaint.surroundings);
-        let prepainted = self.prepaint_run_again(&builder, group, cx);
-        self.leave_surroundings(saved);
-        let (mut element, effects) = prepainted?;
-        let prepaint_end = self.prepaint_index();
-
-        let saved = self.enter_surroundings_in(group.paint.layout_scope, &group.paint.surroundings);
-        self.invalidator.set_phase(DrawPhase::Paint);
-        let paint_start = self.paint_index();
-        element.paint(self, cx);
-        let paint_end = self.paint_index();
-        self.leave_surroundings(saved);
-
-        let after = self.effects().without_root_escapes(&effects);
-        if effects.reasons(&after) != 0 || effects.blockers(&after) != 0 || self.redraw_before_present || self.requested_autoscroll.is_some() {
-            return Err(ScrollApplyDecline::Effects);
-        }
-        let mut runs = self.scroll_patch_end_entering();
-        if runs.len() != 1 || runs[0].id != group.id || self.peek_element_state(&group.id, |state: &RetainedState| state.is_scroll_movable()) != Some(true) {
-            return Err(ScrollApplyDecline::Row);
-        }
-        let (hitboxes_at, operations_at) = (group.at.prepaint[HITBOXES], group.at.paint[OPERATIONS]);
-        for run in &mut runs {
-            run.row = group.row;
-            run.hitboxes = run.hitboxes.start + hitboxes_at..run.hitboxes.end + hitboxes_at;
-            run.ops = run.ops.start + operations_at..run.ops.end + operations_at;
-        }
-        let operations = mem::take(&mut self.next_frame.scene.paint_operations);
-        let edit = RunEdit { from: group.index, removed: 0, added: runs, by_position: true };
-        let splice = self
-            .plan_insertion(
-                (&group.at.prepaint, &group.at.paint),
-                group.at.dispatch_parent,
-                &prepaint_start..&prepaint_end,
-                &paint_start..&paint_end,
-                operations,
-                edit,
-                None,
-            )
-            .ok_or(ScrollApplyDecline::Splice)?;
-        Ok(RowsBuilt {
-            splice,
-            patchable: self.next_frame.patchable.drain().collect(),
-            relocated: self.next_frame.relocated.drain().collect(),
-            // Counted by `Prediction::rebuilding`, not as a row that came in.
-            rows: 0,
-            a11y: Vec::new(),
-            dispatch_parent: Some(group.at.dispatch_parent),
-        })
-    }
-
-    /// Asks the owner for the root of the run, lays it out onto the node it has and prepaints it as the scroller would, at the offset
-    /// the scroll gives. The element comes back with the effects the layout it asked for left out.
-    fn prepaint_run_again(
-        &mut self,
-        builder: &ScrollPatchBuilder,
-        group: &RunAgain,
-        cx: &mut App,
-    ) -> Result<(AnyElement, Effects), ScrollApplyDecline> {
-        self.invalidator.set_phase(DrawPhase::Prepaint);
-        let before = self.effects();
-        let name = group.id.last().ok_or(ScrollApplyDecline::Row)?;
-        let mut element = builder(name, self, cx).ok_or(ScrollApplyDecline::Row)?;
-        let root = self.peek_element_state(&group.id, |state: &RetainedState| state.layout_root()).ok_or(ScrollApplyDecline::Row)?;
-        if !self.layout_node_alive(root) {
-            return Err(ScrollApplyDecline::Height);
-        }
-        let dirty_generation = self.layout_dirty_generation(root);
-        let (counters, unstable, escapable) = (self.engine_counters(), self.unstable_layout_requests(), self.escapable_layout_requests());
-        let laid_out = element.request_layout(self, cx);
-        let after = self.engine_counters();
-        // The root is built where it is: a layout that asked for another node, or changed this one, is a layout of the page.
-        let relaid = laid_out != root
-            || after.nodes_created != counters.nodes_created
-            || after.styles_set != counters.styles_set
-            || after.children_set != counters.children_set
-            || self.layout_dirty_generation(root) != dirty_generation
-            || self.layout_is_dirty(root)
-            || self.unstable_layout_requests() != unstable
-            || self.layout_requests_escape(root, escapable);
-        if relaid {
-            return Err(ScrollApplyDecline::Height);
-        }
-        let effects = before.counting_layout_runs_of(&self.effects());
-        self.scroll_patch_begin_entering(group.div);
-        self.retained.build_next_skipped = true;
-        self.retained.rebuild_mismatched = false;
-        self.with_element_offset(group.moved_by, |window| {
-            element.prepaint(window, cx);
-        });
-        self.retained.build_next_skipped = false;
-        if mem::take(&mut self.retained.rebuild_mismatched) {
-            return Err(ScrollApplyDecline::Height);
-        }
-        if self.take_autoscroll().is_some() {
-            return Err(ScrollApplyDecline::Effects);
-        }
-        // What a root hands to a stacking context outside it is not recorded to be put elsewhere, and nothing paints the scratch lists.
-        if self.lift_lists.iter().flatten().any(|list| list.next_ordinal != 0) {
-            return Err(ScrollApplyDecline::Row);
-        }
-        Ok((element, effects))
     }
 
     fn build_enter_group_in(

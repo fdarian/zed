@@ -2176,10 +2176,10 @@ fn prepaint_unlifted_child(
     {
         let bounds = window.layout_bounds(layout_id);
         if window.lies_outside_the_mask(layout_id, bounds, outset) {
-            let culled = window.scroll_patch_note_culled();
             let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
+            let culled = window.scroll_patch_note_culled(is_root);
             child.prepaint_culled(window, cx);
-            window.scroll_patch_note_culled_root(culled, is_root);
+            window.scroll_patch_note_culled_root(culled);
             return;
         }
     }
@@ -2825,7 +2825,13 @@ impl Div {
                         {
                             window.mark_lifted(*ordinal);
                         } else {
-                            self.children[idx].paint(window, cx);
+                            let child = &mut self.children[idx];
+                            if child.is_culled_root()
+                                && let Some(root) = child.downcast_mut::<crate::Retained>().and_then(|root| root.state_id())
+                            {
+                                window.scroll_patch_note_culled_painted(root);
+                            }
+                            child.paint(window, cx);
                         }
                         if reorders_tab_stops {
                             painted.push(PaintedChild {

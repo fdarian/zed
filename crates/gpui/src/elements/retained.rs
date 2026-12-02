@@ -323,6 +323,11 @@ impl Retained {
         self.overscan.is_some()
     }
 
+    /// Where the state of the element is kept, once the element asked for it.
+    pub(crate) fn state_id(&self) -> Option<&GlobalElementId> {
+        self.global_id.as_ref()
+    }
+
     /// Where the state of the element is kept, which is what the id of an element on the stack
     /// would give it.
     fn global_id(&mut self, window: &mut Window) -> GlobalElementId {
