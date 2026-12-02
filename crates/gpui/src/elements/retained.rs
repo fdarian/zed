@@ -768,10 +768,13 @@ impl Element for Retained {
         if let Some(hitboxes_start) = scroll_run {
             // Where a scroll puts the root is judged against the rounded corners of what holds it
             // from here, and a root of a `div` against the clip: see `ScrollRun::reach`.
-            let reach = (window.content_mask().is_rounded() || window.scroll_patch_in_div()).then(|| {
-                let root = self.root(global_id, window);
-                window.painted_reach(root, bounds, self.reach_outset.or(self.cull_outset))
-            });
+            // A subtree built in a pass that retention is not allowed in (the second of a frame that is
+            // built again) has no state and no reach: a scroll that finds the run without state holds the
+            // frame (`ScrollMiss::Unrecorded`) before it reads one.
+            let reach = (window.content_mask().is_rounded() || window.scroll_patch_in_div())
+                .then(|| self.peek_root(global_id, window))
+                .flatten()
+                .map(|root| window.painted_reach(root, bounds, self.reach_outset.or(self.cull_outset)));
             window.scroll_patch_end_root_prepaint(
                 global_id,
                 hitboxes_start,
@@ -1299,6 +1302,11 @@ impl Retained {
         window
             .peek_element_state(global_id, |state: &RetainedState| state.root)
             .expect("a subtree being prepainted has its state")
+    }
+
+    /// The layout node of the subtree, or `None` for one built where retention is not allowed, which keeps no state.
+    fn peek_root(&self, global_id: &GlobalElementId, window: &mut Window) -> Option<LayoutId> {
+        window.peek_element_state(global_id, |state: &RetainedState| state.root)
     }
 
     /// Prepaint of a subtree that was not built for layout: replay it if it is where it was
