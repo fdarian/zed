@@ -91,10 +91,10 @@ impl RetainedState {
         }
     }
 
-    /// Whether the root, which a scroll put away from where it was recorded, lies wholly outside `mask`: its box where it
-    /// is now, with what the owner says it draws outside it, has no area in common with the mask.
+    /// Whether the root lies wholly outside `mask`: its box where the frame has it, which is where it was recorded and how far a
+    /// scroll moved it since, with what the owner says it draws outside it, has no area in common with the mask.
     pub(crate) fn lies_outside(&self, mask: &ContentMask<Pixels>, outset: Option<Edges<Pixels>>) -> bool {
-        let Some(recorded) = self.recorded.as_ref().filter(|recorded| !recorded.delta.is_zero()) else {
+        let Some(recorded) = self.recorded.as_ref() else {
             return false;
         };
         let place = Bounds::new(recorded.key.bounds.origin + recorded.delta, recorded.key.bounds.size);

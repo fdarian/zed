@@ -1886,7 +1886,7 @@ fn a_child_in_a_holder_whose_area_no_width_multiplies_back_to_declines(cx: &mut 
 }
 
 #[gpui::test]
-fn a_root_that_a_scroll_took_wholly_out_of_the_clip_is_not_patched_and_one_that_is_partly_in_is(cx: &mut TestAppContext) {
+fn a_root_wholly_outside_the_clip_is_not_patched_and_one_that_is_partly_in_is(cx: &mut TestAppContext) {
     let mut page = Page::standard();
     page.patchable = true;
     page.culls = false;
@@ -1895,6 +1895,8 @@ fn a_root_that_a_scroll_took_wholly_out_of_the_clip_is_not_patched_and_one_that_
         fixture.with_window(cx, |window| window.patch_blocker(&ElementId::from(("row", row))))
     };
     assert_eq!(blocker(&fixture, cx, 0), None, "a root at the place it was recorded at");
+    assert_eq!(blocker(&fixture, cx, 3), None, "a root that the clip cuts");
+    assert_eq!(blocker(&fixture, cx, 4), Some(PatchDecline::OutsideClip), "a root recorded below the clip, within the overscan");
     // Row 0 is above the clip from 30 on, and row 1 from 60. The steps are translates, which move the roots that stay.
     fixture.scroll(cx, 10., 12., 20.);
     assert_eq!(blocker(&fixture, cx, 0), None, "partly in the clip");

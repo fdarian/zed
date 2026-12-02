@@ -928,12 +928,12 @@ impl Window {
         }
     }
 
-    /// Whether the frame has `unit`, which a scroll put away from where it was recorded, wholly outside the content mask it
-    /// was recorded under. A frame built whole culls it, and a patch paints it in the region it was recorded in and puts
-    /// what it paints where the frame has it, which writes the operations that the mask hides into the log: the verifier
-    /// compares the log, and the picture is the same either way. A root at its recorded place is clipped as the frame does
-    /// it, so only a root that moved is asked. A root that may lay out again ([`Retained::patchable_relayout`]) is not: a
-    /// scroller's anchor, which a patch of a root above the view keeps in place, is one such patch, and it is the owner's.
+    /// Whether the frame has `unit` wholly outside the content mask it was recorded under: a scroll took it out of its
+    /// scroller's clip, or it was recorded there within the overscan. A frame built whole culls it, or paints none of it,
+    /// where a patch paints every operation of the root and puts them where the frame has the root, so the operations that
+    /// the mask hides land in the log: the verifier compares the log, and the picture is the same either way. A root that may
+    /// lay out again ([`Retained::patchable_relayout`]) is not asked: a scroller's anchor, which a patch of a root above the
+    /// view keeps in place, is one such patch, and it is the owner's.
     ///
     /// Read from what gpui has current outside a draw, the place the recording was made at and how far since a scroll
     /// moved it, and not from what an owner painted: the latter is not updated for a root that was culled.
