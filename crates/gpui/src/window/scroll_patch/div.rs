@@ -13,6 +13,8 @@ use std::cell::{OnceCell, RefCell};
 
 use super::*;
 use crate::elements::snap_scroll_offset;
+use crate::scene::Primitive;
+use crate::TransformationMatrix;
 use crate::ScrollHandle;
 use crate::window::reach_is_apart_from_mask;
 
@@ -56,6 +58,50 @@ pub(crate) struct DivMark {
 pub(crate) struct DivPaint {
     id: ScrollerId,
     start: usize,
+}
+
+/// What the content of a scroller painted that no root holds.
+#[derive(Default)]
+struct Loose {
+    /// The operations (by place in the frame) that a scroll moves by the shift: see [`moves_with_the_content`].
+    moves: Vec<usize>,
+    /// How many paint something that stays where it is or that a scroll cannot say where it ends up.
+    stuck: usize,
+    /// A layer that is not empty or a widening of the groups is among them: the bounds it holds stay where they are.
+    marks: bool,
+}
+
+/// Whether the operation is a quad or a shadow painted under the clip of the scroller, as a plain box of its content is:
+/// a frame built at the new offset paints it the shift further, under the same clip, and in the same place in the order.
+/// One painted under another mask or a transform is cut or placed by something that is not the scroller.
+fn moves_with_the_content(operation: &PaintOperation, clip: &ContentMask<ScaledPixels>) -> bool {
+    let plain = |mask: &ContentMask<ScaledPixels>, transformation: &TransformationMatrix, local_clip: &ContentMask<ScaledPixels>| {
+        mask == clip && *transformation == TransformationMatrix::unit() && *local_clip == ContentMask::unbounded()
+    };
+    match operation {
+        PaintOperation::Quad(quad) | PaintOperation::Primitive(Primitive::Quad(quad)) => {
+            plain(&quad.content_mask, &quad.transformation, &quad.local_clip)
+        }
+        PaintOperation::Primitive(Primitive::Shadow(shadow)) => plain(&shadow.content_mask, &shadow.transformation, &shadow.local_clip),
+        _ => false,
+    }
+}
+
+/// Moves what [`moves_with_the_content`] says moves by `delta`, and leaves the clip around it where it is.
+pub(super) fn move_with_the_content(operation: &mut PaintOperation, delta: Point<ScaledPixels>) {
+    match operation {
+        PaintOperation::Quad(quad) | PaintOperation::Primitive(Primitive::Quad(quad)) => {
+            let mask = quad.content_mask;
+            quad.translate(delta);
+            quad.content_mask = mask;
+        }
+        PaintOperation::Primitive(Primitive::Shadow(shadow)) => {
+            let mask = shadow.content_mask;
+            shadow.translate(delta);
+            shadow.content_mask = mask;
+        }
+        _ => unreachable!("only a quad or a shadow moves with the content"),
+    }
 }
 
 /// A child that culling left out of the frame: what it measured it against, which a scroll that moves the content
@@ -194,11 +240,17 @@ impl Window {
         };
         let frame = &mut self.next_frame.scroll;
         match frame.open.last() {
-            Some(open) if open.id == id => frame.runs.truncate(open.start),
+            Some(open) if open.id == id => {
+                frame.runs.truncate(open.start);
+                if let Some(open) = frame.open.last_mut() {
+                    open.clipped = false;
+                    open.anchored = false;
+                }
+            }
             _ => {
                 frame.mark_nested();
                 let start = frame.runs.len();
-                frame.open.push(OpenList { id, start, div: true, nested: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
+                frame.open.push(OpenList { id, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
             }
         }
         Some(mark)
@@ -226,8 +278,10 @@ impl Window {
             .filter(|id| !held.contains(id))
             .collect();
         let frame = &mut self.next_frame.scroll;
-        let blocked = if open.nested {
+        let blocked = if open.nested || open.clipped {
             Some(ScrollPatchCause::Nested)
+        } else if open.anchored {
+            Some(ScrollPatchCause::Unrooted)
         } else if div.reorders || stickies != mark.stickies || escapes != mark.escapes {
             Some(ScrollPatchCause::Layered)
         } else {
@@ -256,6 +310,34 @@ impl Window {
             blocked,
             stale: false,
         });
+    }
+
+    /// An element pushed a content mask in prepaint. Under a scroller that is a `div`, outside every root, it clips what the
+    /// scroller does not move: a quad or a root under it was recorded under the mask the clip of the scroller leaves, which is
+    /// the clip of the scroller when the nested one covers all of it, and a translate would draw it past the edge of the
+    /// nested one where a frame built whole cuts it. What a root records does not count: it is replayed under the mask around it.
+    #[inline]
+    pub(crate) fn scroll_patch_note_clip(&mut self) {
+        if self.next_frame.scroll.open.is_empty() || self.is_recording_any_relocation() || self.is_culling() {
+            return;
+        }
+        if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
+            open.clipped = true;
+        }
+    }
+
+    /// An anchored element that is not deferred prepaints its children. It places them against the window (flipped and
+    /// snapped to it), not against what the scroller moves, so a translate that moves what is in it by the shift puts it
+    /// where a frame built whole does not: a scroller that holds one outside every root holds the translate. A deferred
+    /// one is prepainted after the scrollers close, and what a root records is replayed where the root is put.
+    #[inline]
+    pub(crate) fn scroll_patch_note_anchored(&mut self) {
+        if self.next_frame.scroll.open.is_empty() || self.is_recording_any_relocation() || self.is_culling() {
+            return;
+        }
+        if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
+            open.anchored = true;
+        }
     }
 
     /// The scroller begins to paint its children, which its frame (left by prepaint) holds the operations of.
@@ -349,12 +431,11 @@ impl Window {
         self.rendered_frame.scroll.runs.iter().enumerate().filter(move |(_, run)| run.list == id)
     }
 
-    /// How many of the operations in `range` paint something and are not in one of `held`, which are the ranges of the
-    /// runs, sorted.
-    fn paints_outside(&self, range: &Range<usize>, held: &[&Range<usize>]) -> usize {
+    /// Sorts the operations in `range` that are not in one of `held` (the ranges of the runs, sorted) into what a scroll moves
+    /// ([`Loose::moves`]) and what paints something it cannot move ([`Loose::stuck`]).
+    fn loose_operations(&self, range: &Range<usize>, held: &[&Range<usize>], clip: &ContentMask<ScaledPixels>, loose: &mut Loose) {
         let operations = &self.rendered_frame.scene.paint_operations;
         let mut at = held.partition_point(|held| held.end <= range.start);
-        let mut count = 0;
         for ix in range.clone() {
             while held.get(at).is_some_and(|held| held.end <= ix) {
                 at += 1;
@@ -362,12 +443,17 @@ impl Window {
             if held.get(at).is_some_and(|held| held.start <= ix) {
                 continue;
             }
-            count += match operations.get(ix).map(PaintOperation::extent) {
-                Some(Extent::Nowhere | Extent::Mark) | None => 0,
-                Some(_) => 1,
-            };
+            let Some(operation) = operations.get(ix) else { continue };
+            if moves_with_the_content(operation, clip) {
+                loose.moves.push(ix);
+                continue;
+            }
+            match operation.extent() {
+                Extent::Nowhere => {}
+                Extent::Mark => loose.marks |= !operation.changes_no_pixel_or_order(),
+                _ => loose.stuck += 1,
+            }
         }
-        count
     }
 
     pub(super) fn hitbox_places(&self) -> FxHashMap<HitboxId, usize> {
@@ -506,14 +592,20 @@ impl Window {
         }
 
         // Whatever the content painted that no root holds has to move with it, and only a hitbox of a plain
-        // element does: the box moves, and the clip around it stays.
+        // element and a quad or shadow of one do: the box moves, and the clip around it stays.
         let mut held_ops: Vec<&Range<usize>> = self.div_runs(div.id).map(|(_, run)| &run.ops).collect();
         held_ops.sort_by_key(|range| range.start);
-        let unrooted_ops = std::iter::once(&div.ops)
-            .chain(&div.lifted_ops)
-            .map(|range| self.paints_outside(range, &held_ops))
-            .sum::<usize>();
-        if unrooted_ops > 0 {
+        let clip = self.snapped_mask(div.clip);
+        let mut loose = Loose::default();
+        for range in std::iter::once(&div.ops).chain(&div.lifted_ops) {
+            self.loose_operations(range, &held_ops, &clip, &mut loose);
+        }
+        if !loose.moves.is_empty() && loose.marks {
+            loose.stuck += 1;
+        }
+        loose.moves.sort_unstable();
+        loose.moves.dedup();
+        if loose.stuck > 0 {
             held.cause(ScrollPatchCause::Unrooted);
         } else if !div.unrooted.is_empty() {
             let at = self.hitboxes_with_ids(&div.unrooted);
@@ -560,6 +652,7 @@ impl Window {
                 rows: 0..0,
                 rebuilds: Vec::new(),
                 deltas: places.into_iter().map(|(run, total, _)| (run.id.clone(), total)).collect(),
+                loose: loose.moves,
                 thumbs,
                 div: Some(offset),
                 entering,

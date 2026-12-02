@@ -18,8 +18,8 @@ use std::{
 };
 
 use crate::{
-    AbsoluteLength, AnyElement, App, AtomicExtent, AvailableSpace, DefiniteLength, Edges,
-    InlineBox, InlineContent, LayoutId, Pixels, Point, SharedLayoutEngine, Size, TaffyLayoutEngine,
+    AbsoluteLength, AnyElement, App, AtomicExtent, AvailableSpace, Bounds, DefiniteLength, Edges,
+    InlineBox, InlineContent, LayoutId, LeafOverflow, Pixels, Point, SharedLayoutEngine, Size, TaffyLayoutEngine,
     VerticalAlign,
     Window, px, size, taffy::RequestSignature,
 };
@@ -399,6 +399,35 @@ impl AtomicInlines {
         boxes
     }
 
+    /// How far the boxes, laid out as the last `measure` left them, paint beyond the box `text` of the text they are
+    /// in, once the text puts each at the origin `origins` gives its byte (in the coordinates of `text`): what a box
+    /// that is outside it reaches, and what a descendant that overflows its box does, as an inline block with a child
+    /// taller than it. The extent of the text in the engine it is in includes it.
+    pub(crate) fn painted_overflow(
+        &self,
+        origins: &[(usize, Point<Pixels>)],
+        text: Bounds<Pixels>,
+        window: &mut Window,
+    ) -> LeafOverflow {
+        let rem_size = window.rem_size();
+        let engine = self.engine();
+        let scale_factor = window.scale_factor();
+        window.with_layout_engine(&engine, |window| {
+            let engine = window.layout_engine_mut();
+            self.slots.iter().fold(LeafOverflow::default(), |overflow, slot| {
+                let Some((_, origin)) = origins.iter().find(|(index, _)| *index == slot.index) else {
+                    return overflow;
+                };
+                let own = engine.layout_bounds(slot.layout_id, scale_factor);
+                let shift = slot.box_origin(*origin, rem_size) - own.origin;
+                let extent = engine
+                    .painted_extent(slot.layout_id, scale_factor)
+                    .map(|extent| Bounds::new(extent.origin + shift, extent.size));
+                overflow.max(LeafOverflow::of_extent(text, extent))
+            })
+        })
+    }
+
     /// Prepaints each box with its margin box at the origin `origins` gives its byte.
     pub(crate) fn prepaint(
         &mut self,
@@ -415,13 +444,7 @@ impl AtomicInlines {
                     continue;
                 };
                 slot.restore_layout(window, cx);
-                let offset = crate::point(
-                    slot.offset.x.to_pixels(slot.used_containing_width.into(), rem_size),
-                    slot.offset.y.to_pixels(slot.containing_height.get().into(), rem_size),
-                );
-                let origin = *origin
-                    + crate::point(slot.used_margin.left, slot.used_margin.top)
-                    + offset;
+                let origin = slot.box_origin(*origin, rem_size);
                 slot.element.prepaint_at_unsnapped(origin, window, cx);
             }
         });
@@ -438,6 +461,15 @@ impl AtomicInlines {
 }
 
 impl Slot {
+    /// Where the border box is when the margin box is at `origin`.
+    fn box_origin(&self, origin: Point<Pixels>, rem_size: Pixels) -> Point<Pixels> {
+        let offset = crate::point(
+            self.offset.x.to_pixels(self.used_containing_width.into(), rem_size),
+            self.offset.y.to_pixels(self.containing_height.get().into(), rem_size),
+        );
+        origin + crate::point(self.used_margin.left, self.used_margin.top) + offset
+    }
+
     fn lay_out(&mut self, layout: Layout, window: &mut Window, cx: &mut App) -> Size<Pixels> {
         if self.laid_out_as != Some(layout) {
             let (space, containing_width) = match layout {
@@ -652,6 +684,8 @@ mod tests {
         /// `containing_height`.
         pub offset_fraction: (f32, f32),
         pub containing_height: f32,
+        /// A child of this width and height, which the box does not make room for.
+        pub overflowing_child: Option<(f32, f32)>,
     }
 
     pub(super) fn atomic(width: f32, height: f32) -> Atomic {
@@ -672,6 +706,7 @@ mod tests {
             parent: None,
             containing_height: 0.,
             offset_fraction: (0., 0.),
+            overflowing_child: None,
         }
     }
 
@@ -724,6 +759,11 @@ mod tests {
             self
         }
 
+        pub(super) fn overflowing(mut self, width: f32, height: f32) -> Self {
+            self.overflowing_child = Some((width, height));
+            self
+        }
+
         fn inline(&self, index: usize, selector: &'static str) -> AtomicInline {
             let mut child = div().id(selector).debug_selector(|| selector.to_string());
             if let Some(clicks) = self.clicks.clone() {
@@ -745,6 +785,9 @@ mod tests {
             }
             if let Some(height) = self.height {
                 child = child.h(crate::px(height));
+            }
+            if let Some((width, height)) = self.overflowing_child {
+                child = child.child(div().w(crate::px(width)).h(crate::px(height)));
             }
             let [top, right, bottom, left] = self.padding;
             child = child
@@ -833,6 +876,8 @@ mod tests {
         /// its own.
         pub flex_row: Option<f32>,
         pub insets: Vec<crate::TextInset>,
+        /// The height of the paragraph, which its text shrinks to when it is shorter than the lines.
+        pub height: Option<f32>,
     }
 
     struct Paragraph {
@@ -895,6 +940,9 @@ mod tests {
                 .child(text);
             if setup.flex_row.is_none() {
                 paragraph = paragraph.w(crate::px(setup.width));
+            }
+            if let Some(height) = setup.height {
+                paragraph = paragraph.h(crate::px(height));
             }
             // CSS's initial `overflow-wrap` and the spaces that hang at the end of a line,
             // which gpui does not default to.
@@ -1368,6 +1416,7 @@ mod tests {
                 text_align: None,
                 flex_row: None,
                 insets: Vec::new(),
+                height: None,
             });
             assert_close(laid.paragraph.size.height, height, name);
             assert_close(
@@ -2157,5 +2206,140 @@ mod tests {
             }
             assert_eq!(kept_cost.measures, 0, "{name}: the frame after it measured the text");
         }
+    }
+
+    /// The painted extent of the text node in the engine it is in, and its own box, once the
+    /// text with `atomics` was laid out.
+    fn extent_of_text(atomics: Vec<Atomic>) -> (crate::Bounds<Pixels>, crate::Bounds<Pixels>, Vec<crate::Bounds<Pixels>>) {
+        let o = OBJECT;
+        extent_of_setup(Setup { width: 150., text: format!("xx {o} yy"), atomics, ..Default::default() })
+    }
+
+    fn extent_of_setup(setup: Setup) -> (crate::Bounds<Pixels>, crate::Bounds<Pixels>, Vec<crate::Bounds<Pixels>>) {
+        let mut app = TestApp::with_text_system(Arc::new(FixedMetricsTextSystem::menlo()));
+        let count = setup.atomics.len();
+        let layout = Rc::new(RefCell::new(None));
+        let mut window = app.open_window({
+            let layout = layout.clone();
+            move |_, _| Paragraph { setup, layout }
+        });
+        window.draw();
+        let layout = layout.borrow().clone().expect("the paragraph was rendered");
+        window.update(|_, window, _| {
+            let id = layout.layout_id().expect("the text requested its layout");
+            let scale_factor = window.scale_factor();
+            let engine = window.layout_engine_mut();
+            let own = engine.layout_bounds(id, scale_factor);
+            let extent = engine.painted_extent(id, scale_factor).expect("nothing in the text is placed elsewhere");
+            let boxes = (0..count)
+                .map(|ix| window.rendered_frame.debug_bounds[format!("box{ix}").as_str()])
+                .collect();
+            (own, extent, boxes)
+        })
+    }
+
+    #[test]
+    fn the_painted_extent_of_a_text_includes_what_a_child_of_an_atomic_inline_overflows() {
+        let (own, extent, _) = extent_of_text(vec![atomic(30., 10.)]);
+        assert_eq!(extent, own, "a box that holds what is in it adds nothing");
+
+        let (own, extent, boxes) = extent_of_text(vec![atomic(30., 10.).overflowing(50., 90.)]);
+        // The text reaches as far as the child, from where the box is in it.
+        assert!(extent.bottom() >= boxes[0].bottom() + px(80.), "the child reaches 80px below the box");
+        assert_close(extent.bottom() - boxes[0].top(), 90., "the text reaches as far as the child below the top of the box");
+        assert!(extent.right() >= boxes[0].left() + px(50.), "and as far to the right");
+        assert_eq!(extent.top(), own.top());
+        assert_eq!(extent.left(), own.left());
+    }
+
+    #[test]
+    fn the_painted_extent_of_a_text_includes_a_box_that_is_outside_the_box_of_the_text() {
+        let o = OBJECT;
+        let cases: Vec<(&str, Setup)> = vec![
+            (
+                "an inline block wider than the paragraph",
+                Setup { width: 100., text: format!("xx {o} yy"), atomics: vec![atomic(240., 10.)], ..Default::default() },
+            ),
+            (
+                "a paragraph shorter than its lines",
+                Setup {
+                    width: 60.,
+                    height: Some(20.),
+                    text: format!("xx {o} yy {o} zz {o}"),
+                    atomics: vec![atomic(40., 10.), atomic(40., 10.), atomic(40., 10.)],
+                    ..Default::default()
+                },
+            ),
+            (
+                "a box raised by a length",
+                Setup {
+                    width: 150.,
+                    text: format!("{o} yy"),
+                    atomics: vec![atomic(30., 10.).aligned(VerticalAlign::Offset { length: px(60.), line_height_fraction: 0. })],
+                    ..Default::default()
+                },
+            ),
+            (
+                "a box lowered by a length",
+                Setup {
+                    width: 150.,
+                    text: format!("{o} yy"),
+                    atomics: vec![atomic(30., 10.).aligned(VerticalAlign::Offset { length: px(-60.), line_height_fraction: 0. })],
+                    ..Default::default()
+                },
+            ),
+            (
+                "a box that is offset",
+                Setup { width: 150., text: format!("xx {o} yy"), atomics: vec![atomic(30., 10.).offset(0., 70.)], ..Default::default() },
+            ),
+        ];
+        let mut outside = 0;
+        for (name, setup) in cases {
+            let (own, extent, boxes) = extent_of_setup(setup);
+            for (ix, bounds) in boxes.iter().enumerate() {
+                assert!(
+                    extent.left() <= bounds.left()
+                        && extent.top() <= bounds.top()
+                        && extent.right() >= bounds.right()
+                        && extent.bottom() >= bounds.bottom(),
+                    "{name}: the box {ix} {bounds:?} is outside the extent {extent:?} of the text {own:?}"
+                );
+                outside += usize::from(bounds.right() > own.right() || bounds.bottom() > own.bottom() || bounds.top() < own.top());
+            }
+        }
+        assert!(outside >= 2, "the cases have boxes outside the box of the text");
+    }
+
+    #[test]
+    fn the_painted_extent_follows_the_atomic_inline_that_changed() {
+        let o = OBJECT;
+        let setup = |atomic: Atomic| Setup { width: 150., text: format!("xx {o} yy"), atomics: vec![atomic], ..Default::default() };
+        let mut app = TestApp::with_text_system(Arc::new(FixedMetricsTextSystem::menlo()));
+        let layout = Rc::new(RefCell::new(None));
+        let first = setup(atomic(30., 10.).overflowing(30., 90.));
+        let mut window = app.open_window({
+            let layout = layout.clone();
+            move |_, _| Paragraph { setup: first, layout }
+        });
+        // The frame of the edit is the one whose cull reads the extent, so the extent is read after that one alone.
+        let mut reach_below_the_text = |atomic: Atomic| {
+            let setup = setup(atomic);
+            window.update(|view, _, cx| {
+                view.setup = setup;
+                cx.notify();
+            });
+            let layout = layout.borrow().clone().expect("the paragraph was rendered");
+            window.update(|_, window, _| {
+                let id = layout.layout_id().expect("the text requested its layout");
+                let scale_factor = window.scale_factor();
+                let engine = window.layout_engine_mut();
+                let own = engine.layout_bounds(id, scale_factor);
+                engine.painted_extent(id, scale_factor).expect("bounded").bottom() - own.bottom()
+            })
+        };
+        // The box is on the baseline of the line of 20 px, 7 px from its top, and the child is as tall as it says from there.
+        assert_close(reach_below_the_text(atomic(30., 10.).overflowing(30., 90.)), 77., "the box that overflows");
+        assert_close(reach_below_the_text(atomic(30., 10.)), 0., "the box that no longer does");
+        assert_close(reach_below_the_text(atomic(30., 10.).overflowing(30., 40.)), 27., "the box that overflows less");
     }
 }

@@ -1,7 +1,7 @@
 use crate::{
     ActiveTooltip, AnyView, App, AtomicCarry, AtomicInline, AtomicInlines, AtomicMeasure, Bounds,
     DispatchPhase, Element, ElementId, EndTruncation, GlobalElementId, GlyphInset,
-    HighlightStyle, Hitbox, HitboxBehavior, InlineBox, InspectorElementId, IntoElement, LayoutId, MeasureRun, MeasuredLeaf,
+    HighlightStyle, Hitbox, HitboxBehavior, InlineBox, InspectorElementId, IntoElement, LayoutId, LeafOverflow, MeasureRun, MeasuredLeaf,
     MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
     SharedString, Size, TextBoxMetrics, TextBoxTrim, TextInset, TextLayoutOptions, TextOverflow, TextRun,
     TextStyle, TooltipId, TruncateFrom,
@@ -753,16 +753,18 @@ impl Element for StyledText {
 
     fn paint_culled(
         &mut self,
-        id: Option<&GlobalElementId>,
-        inspector_id: Option<&InspectorElementId>,
-        bounds: Bounds<Pixels>,
-        request_layout: &mut Self::RequestLayoutState,
-        prepaint: &mut Self::PrepaintState,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _request_layout: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
         window: &mut Window,
         cx: &mut App,
     ) {
-        if self.atomics.is_some() {
-            self.paint(id, inspector_id, bounds, request_layout, prepaint, window, cx);
+        // The glyphs are outside the mask and are not painted. Each atomic inline is an element of
+        // its own, in the culled subtree too, and paints what a culled element still owes.
+        if let Some(atomics) = &self.atomics {
+            atomics.borrow_mut().paint(window, cx);
         }
     }
 }
@@ -871,6 +873,43 @@ impl TextLayoutInner {
     fn unsnapped_offset(&self) -> Point<Pixels> {
         point(self.phase.x, self.phase.y - self.phase_y)
     }
+}
+
+/// Where the top left corner of the margin box of each atomic inline of `lines` is, with the byte of its placeholder, when
+/// the first line starts at `line_origin` in a text box `bounds`.
+fn atomic_origins_in(
+    lines: &[WrappedLine],
+    line_height: Pixels,
+    align: crate::TextAlignment,
+    mut line_origin: Point<Pixels>,
+    bounds: Bounds<Pixels>,
+) -> SmallVec<[(usize, Point<Pixels>); 2]> {
+    let mut origins = SmallVec::new();
+    let mut line_start_ix = 0;
+    for line in lines {
+        for (index, origin) in line.object_origins(line_origin, line_height, align, Some(bounds)) {
+            origins.push((line_start_ix + index, origin));
+        }
+        line_origin.y += line.size(line_height).height;
+        line_start_ix += line.len() + 1;
+    }
+    origins
+}
+
+/// What the atomic inlines of a text laid out as `lines`, in a box of `size`, paint beyond the box (see
+/// [`AtomicInlines::painted_overflow`]).
+fn atomics_overflow(
+    atomics: &RefCell<AtomicInlines>,
+    lines: &[WrappedLine],
+    line_height: Pixels,
+    align: crate::TextAlignment,
+    trim_top: Pixels,
+    size: Size<Pixels>,
+    window: &mut Window,
+) -> LeafOverflow {
+    let bounds = Bounds::new(Point::default(), size);
+    let origins = atomic_origins_in(lines, line_height, align, point(Pixels::ZERO, -trim_top), bounds);
+    atomics.borrow().painted_overflow(&origins, bounds, window)
 }
 
 /// What the layout node of a text keeps besides its measure: the text it measured, and the engine
@@ -987,6 +1026,14 @@ impl TextLayout {
                     }
                     _ => inline_boxes.to_vec(),
                 };
+                // The boxes are laid out as the text places them only in a placing run, and where they are in the text is
+                // known once its lines are shaped.
+                let overflow_of = |window: &mut Window, lines: &[WrappedLine], trim_top: Pixels, size: Size<Pixels>| match &atomics {
+                    Some(atomics) if run == MeasureRun::Place => {
+                        atomics_overflow(atomics, lines, line_height, alignment, trim_top, size, window)
+                    }
+                    _ => LeafOverflow::default(),
+                };
                 let unmeasurable = |wrap_width, truncate_width| {
                     if run == MeasureRun::Place {
                         element_state.place(TextLayoutInner {
@@ -1071,6 +1118,7 @@ impl TextLayout {
                     return MeasuredLeaf {
                         size,
                         first_baseline: text_layout.first_baseline(),
+                        painted_overflow: overflow_of(window, text_layout.lines.as_slice(), text_layout.trim_top, size),
                     };
                 }
 
@@ -1228,6 +1276,7 @@ impl TextLayout {
                     paint_hash,
                 };
                 let first_baseline = inner.first_baseline();
+                let painted_overflow = overflow_of(window, inner.lines.as_slice(), inner.trim_top, size);
                 // A probe answers a size question at a width the text may never be laid out at.
                 // The handle holds the layout that was placed and prepainted, which a retained
                 // root replays without measuring or prepainting again.
@@ -1238,6 +1287,7 @@ impl TextLayout {
                 MeasuredLeaf {
                     size,
                     first_baseline,
+                    painted_overflow,
                 }
             }
         };
@@ -1437,17 +1487,16 @@ impl TextLayout {
             .expect("prepaint has not been performed");
         let line_height = element_state.line_height;
 
-        let mut origins = SmallVec::new();
         let unsnapped_offset = element_state.unsnapped_offset();
-        let mut line_origin = element_state.line_origin(bounds);
-        let mut line_start_ix = 0;
-        for line in element_state.lines.iter() {
-            for (index, origin) in line.object_origins(line_origin, line_height, align, Some(bounds))
-            {
-                origins.push((line_start_ix + index, origin + unsnapped_offset));
-            }
-            line_origin.y += line.size(line_height).height;
-            line_start_ix += line.len() + 1;
+        let mut origins = atomic_origins_in(
+            &element_state.lines,
+            line_height,
+            align,
+            element_state.line_origin(bounds),
+            bounds,
+        );
+        for (_, origin) in &mut origins {
+            *origin += unsnapped_offset;
         }
         origins
     }

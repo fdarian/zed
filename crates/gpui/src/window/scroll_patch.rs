@@ -81,6 +81,7 @@ mod div;
 mod shift;
 
 pub(crate) use div::{DivFrame, DivScroll};
+use div::move_with_the_content;
 pub use div::{ScrollTranslated, ScrollTranslation};
 
 /// Why a frame drawn after a list scroll is not a pure translate of the frame shown, the first of
@@ -625,6 +626,12 @@ struct OpenList {
     div: bool,
     /// Something that scrolls or paints in its own right opened inside it.
     nested: bool,
+    /// An element that is not in a root pushed a content mask inside it, which a translate cannot move: see
+    /// [`Window::scroll_patch_note_clip`].
+    clipped: bool,
+    /// An anchored element that is not in a root is placed inside it, against the window: see
+    /// [`Window::scroll_patch_note_anchored`].
+    anchored: bool,
     /// The children of a scroller that culling left out.
     culled: Vec<div::Culled>,
     /// The hitboxes of the children that are lifted and are not roots.
@@ -981,6 +988,8 @@ struct Prediction {
     thumbs: Vec<(usize, Option<Bounds<Pixels>>)>,
     /// For the scroll of a `div`: the offset it is at, and `list` is the scroller. Its content moves by `shift`.
     div: Option<Point<Pixels>>,
+    /// For the scroll of a `div`: the operations no root holds that move by `shift` as they are, by place in the frame, ascending.
+    loose: Vec<usize>,
     /// For the scroll of a `div`: the children the commit put in.
     entering: Vec<ScrollEntering>,
     /// For the scroll of a `div`: the roots of the content that the commit took out, which the frame takes out of the
@@ -1275,7 +1284,7 @@ impl Window {
             Some(open) if open.id == id => frame.runs.truncate(open.start),
             _ => {
                 frame.mark_nested();
-                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, culled: Vec::new(), lifted_hitboxes: Vec::new() })
+                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, clipped: false, anchored: false, culled: Vec::new(), lifted_hitboxes: Vec::new() })
             }
         }
     }
@@ -1338,7 +1347,7 @@ impl Window {
     pub(crate) fn scroll_patch_begin_entering(&mut self, div: ScrollerId) {
         let frame = &mut self.next_frame.scroll;
         let start = frame.runs.len();
-        frame.open.push(OpenList { id: div, start, div: true, nested: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
+        frame.open.push(OpenList { id: div, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), lifted_hitboxes: Vec::new() });
     }
 
     /// The runs of the children the scratch frame prepainted for a `div` scroller.
@@ -1822,6 +1831,7 @@ impl Window {
                 deltas: places.into_iter().map(|(run, total, _)| (run.id.clone(), total)).collect(),
                 thumbs,
                 div: None,
+                loose: Vec::new(),
                 entering: Vec::new(),
                 leaving: Vec::new(),
             }),
@@ -2798,6 +2808,13 @@ impl Window {
             run.reach = run.reach.map(|reach| Bounds::new(reach.origin + moved_by, reach.size));
             run.delta = movement.total;
             roots.push((run.id.clone(), movement.total, run.hook.is_some()));
+        }
+        for ix in &prediction.loose {
+            let operation = &mut self.rendered_frame.scene.paint_operations[*ix];
+            moved_extents.push(operation.extent());
+            move_with_the_content(operation, prediction.shift.scale(scale_factor));
+            moved_extents.push(operation.extent());
+            moved_ranges.push(*ix..*ix + 1);
         }
         let shifted = shift
             .filter(|shift| shift.holds(&moved_extents))

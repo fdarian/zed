@@ -427,15 +427,14 @@ fn a_pointer_that_moved_is_a_hover_change_and_the_only_reason_when_it_is_counted
 }
 
 #[gpui::test]
-fn rows_recorded_with_no_overscan_are_built_again_where_they_are(cx: &mut TestAppContext) {
+fn rows_recorded_with_no_overscan_are_moved_over_the_whole_view(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx, Some(0.), false);
-    // The row 3 spans 90 to 120 and the region is the view: a row moved up by 5 leaves 95 to 100 of the
-    // view with nothing recorded, so the rows are built where they are put.
+    // The row 3 spans 90 to 120: a row moved up by 5 leaves 95 to 100 of the view, which the region of a
+    // row covers (the view, the row, and the view past it) however far the row is moved while it shows.
     fixture.scroll(cx, 10., 10., 5.);
     let counters = fixture.counters(cx);
     assert_eq!((counters.frames, counters.eligible, counters.patched, counters.mispredicted), (1, 1, 1, 0), "{counters:?}");
-    assert_eq!((counters.rows_rebuilt, counters.rows_removed), (counters.rows_built, 0), "{counters:?}");
-    assert!(counters.rows_rebuilt >= 1, "{counters:?}");
+    assert_eq!(counters.rows_rebuilt, 0, "{counters:?}");
     for reason in ScrollPatchReason::ALL {
         assert_eq!(counters.reasons(reason), 0, "{reason:?}: {counters:?}");
     }
@@ -502,14 +501,14 @@ fn no_row_is_built_again_when_the_owner_names_none(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn rows_moved_down_are_built_again_where_they_are(cx: &mut TestAppContext) {
+fn rows_moved_down_are_moved_where_they_are_put(cx: &mut TestAppContext) {
     let fixture = Fixture::new(cx, Some(0.), false);
     fixture.scroll(cx, 10., 10., 40.);
     let before = fixture.counters(cx);
     fixture.scroll(cx, 10., 10., -5.);
     let counters = fixture.counters(cx);
     assert_eq!(counters.eligible - before.eligible, 1, "{counters:?}");
-    assert!(counters.rows_rebuilt > before.rows_rebuilt, "{counters:?}");
+    assert_eq!(counters.rows_rebuilt, before.rows_rebuilt, "{counters:?}");
     assert_eq!(counters.mispredicted, 0, "{counters:?}");
 }
 

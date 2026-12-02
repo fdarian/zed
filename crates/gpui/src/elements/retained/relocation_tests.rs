@@ -1550,14 +1550,31 @@ fn rows_that_hand_a_box_over_come_from_past_the_region_built_and_are_moved_again
     scroll_through(&pair, cx, &[1007.]);
     let moved = pair.counters(cx);
     assert!(moved.relocations > settled.relocations, "{moved:?}");
+}
 
-    // A scroll by more than the overscan leaves a part of the view that the region of a row does not cover.
-    let pair = Pair::in_context(cx, rows(60, 40., Kind::Lifting), 1., Rounding::Nothing);
+#[test]
+fn a_row_that_stays_in_view_past_the_trip_of_its_region_is_built_where_it_is_put() {
+    // A row taller than the view is kept for as long as any of it shows, which is further than it was recorded to be
+    // moved: its region reaches the overscan of it past the clip, not its whole height. The trip of a row is two
+    // overscans, two views and the overscan (740), and a jump of 1300 puts the row that shows further from where it
+    // was recorded than that, where a jump of 500 does not.
+    let cx = &mut app();
+    let pair = Pair::new(cx, rows(4, 1500., Kind::Plain), 1., false);
     pair.draw(cx);
+    pair.assert_same(cx, "before the jump");
     let before = pair.counters(cx);
-    scroll_through(&pair, cx, &[150.]);
+    scroll_through(&pair, cx, &[500.]);
+    let within = pair.counters(cx);
+    assert_eq!(within.relocation_misses(RelocationMiss::Region), before.relocation_misses(RelocationMiss::Region), "{within:?}");
+    scroll_through(&pair, cx, &[0., 1300.]);
     let after = pair.counters(cx);
-    assert!(after.relocation_misses(RelocationMiss::Region) > before.relocation_misses(RelocationMiss::Region), "{after:?}");
+    assert!(after.relocation_misses(RelocationMiss::Region) > within.relocation_misses(RelocationMiss::Region), "{after:?}");
+    assert_eq!(after.mismatches, 0, "{after:?}");
+    // The row built where it was put is recorded there, and the jump back moves it.
+    pair.draw(cx);
+    pair.draw(cx);
+    pair.assert_same(cx, "after replaying it");
+    scroll_through(&pair, cx, &[1100., 0.]);
 }
 
 #[test]

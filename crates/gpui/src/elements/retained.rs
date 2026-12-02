@@ -300,8 +300,10 @@ impl Retained {
 
     /// Records the subtree so that a frame can put it elsewhere than it was recorded, by a whole
     /// number of device pixels: the way a scroller moves its content. The subtree is prepainted
-    /// and painted in a region that reaches `overscan` past the clip around it, so that what
-    /// scrolling brings into view soon is recorded too. It is replayed at the place the key says
+    /// and painted in a region that covers the clip around it for the whole of the trip the subtree
+    /// is kept for: from `overscan` before the clip to `overscan` past it, which is `overscan`
+    /// twice, the clip and the subtree on each side, so that what scrolling brings into view is
+    /// recorded, and a recording is not out of date where it shows. It is replayed at the place the key says
     /// without being built when the surroundings are the same but for that and for the clip
     /// around it, the part of it that shows now was recorded, and no rounded clip in it is cut by
     /// that clip differently than painting it there would cut it (see
@@ -595,7 +597,7 @@ impl RetainedState {
                 }
             }
             if let Some(relocation) = &recorded.relocation {
-                text.push_str(&relocation.describe());
+                text.push_str(&relocation.describe("handle "));
             }
             text
         };
@@ -1824,7 +1826,8 @@ impl Retained {
         if !self.clears_rounded_corners(global_id, bounds, window) {
             return (None, Some(NonRelocatable::Clip));
         }
-        let relocation = Relocation::new(window.content_mask(), overscan, window.retained.reference);
+        let reach = self.cull_outset.map_or(bounds, |outset| bounds.extend(outset));
+        let relocation = Relocation::new(window.content_mask(), overscan, reach, window.retained.reference);
         (Some(relocation), None)
     }
 

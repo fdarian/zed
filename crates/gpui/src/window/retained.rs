@@ -737,7 +737,7 @@ impl PlainPaint {
         let recorded = self.recorded.borrow();
         match &recorded.paint {
             Some(paint) if self.origin.paint_now().1 == window.building_serial() => {
-                let handles = self.relocation.borrow().as_ref().map(Relocation::describe).unwrap_or_default();
+                let handles = self.relocation.borrow().as_ref().map(|relocation| relocation.describe(CELL_HANDLE)).unwrap_or_default();
                 format!("\nlifted\n{}{handles}", paint.describe(window, loose))
             }
             _ => "\nlifted (not painted)".to_owned(),
@@ -1588,6 +1588,9 @@ fn covers(outer: &Bounds<Pixels>, inner: &Bounds<Pixels>) -> bool {
             && outer.bottom() >= inner.bottom())
 }
 
+/// Begins the line of what a lifted cell holds outside the frame, in the text of a subtree.
+pub(crate) const CELL_HANDLE: &str = "lifted handle ";
+
 /// Something a subtree holds outside the frame that is moved with it, such as the bounds of a text
 /// that a handle outside the frame reads.
 #[derive(Clone)]
@@ -1620,12 +1623,31 @@ pub struct Relocation {
 }
 
 impl Relocation {
-    /// A recording of a subtree in a region that reaches `overscan` past the content mask
-    /// `ambient` around it.
-    pub(crate) fn new(ambient: ContentMask<Pixels>, overscan: Pixels, direct: bool) -> Self {
+    /// A recording of a subtree, which paints in `reach`, in a region that covers the content mask
+    /// `ambient` around it wherever it is kept.
+    ///
+    /// A subtree is kept while it is within `overscan` of the mask, on either side, so the
+    /// farthest it goes from where it was recorded, before a frame that builds culls it, is
+    /// `overscan` before the mask, across it and `overscan` past it: `2 * overscan` and the size of
+    /// the mask and of the subtree. Frames that only move what is recorded cull nothing, and one
+    /// moves the subtree past where it is kept by as much as its scroll: the region reaches one
+    /// more size of the mask, which is as much as such a frame can be taken to move it, past the
+    /// mask on each side, in each axis.
+    ///
+    /// The size of the subtree counts as much as the overscan at most: a subtree taller than the
+    /// overscan is kept for as long as any of it is within the overscan, and a region that grew with
+    /// all of its height would be recorded, and checked, over a distance that no frame needs.
+    pub(crate) fn new(ambient: ContentMask<Pixels>, overscan: Pixels, reach: Bounds<Pixels>, direct: bool) -> Self {
+        let trip = size(
+            overscan + overscan + ambient.bounds.size.width * 2. + reach.size.width.min(overscan),
+            overscan + overscan + ambient.bounds.size.height * 2. + reach.size.height.min(overscan),
+        );
         Self {
             info: RelocationInfo {
-                region: ambient.bounds.dilate(overscan),
+                region: Bounds::new(
+                    ambient.bounds.origin - point(trip.width, trip.height),
+                    ambient.bounds.size + trip + trip,
+                ),
                 rounded: Vec::new(),
                 decisions: Vec::new(),
             },
@@ -1641,10 +1663,10 @@ impl Relocation {
 
     /// A recording of a subtree in a culled one, under the content mask `ambient` around it.
     pub(crate) fn culled(ambient: ContentMask<Pixels>, direct: bool) -> Self {
-        Self {
-            culled: true,
-            ..Self::new(ambient, Pixels::ZERO, direct)
-        }
+        let mut relocation = Self::new(ambient, Pixels::ZERO, Bounds::default(), direct);
+        relocation.info.region = ambient.bounds;
+        relocation.culled = true;
+        relocation
     }
 
     /// The content mask that cuts what the subtree puts in the frame where it is put: the rectangle of
@@ -1691,12 +1713,13 @@ impl Relocation {
         }
     }
 
-    pub(crate) fn describe(&self) -> String {
+    /// What the handles hold now, a line each that begins with `prefix`: the prefix says whose they are (see
+    /// [`CELL_HANDLE`]), for a text that leaves out the lines of a cell that holds nothing.
+    pub(crate) fn describe(&self, prefix: &str) -> String {
         self.handles
             .iter()
-            .map(|handle| (handle.describe)())
-            .collect::<Vec<_>>()
-            .join("\n")
+            .map(|handle| format!("{prefix}{}\n", (handle.describe)()))
+            .collect()
     }
 }
 
@@ -3506,7 +3529,7 @@ pub(crate) struct SubtreeText {
 impl SubtreeText {
     pub(crate) fn new(loose: bool, strict: &str, loosened: &str) -> Self {
         let normalized = |text: &str| strip_what_holds_nothing(&strip_draw_orders(text));
-        Self { loose, strict: normalized(strict), loosened: normalized(loosened) }
+        Self { loose, strict: normalized(strict), loosened: strip_empty_cells(&normalized(loosened)) }
     }
 
     /// The texts of the two sides if they differ. They are compared without what only a region
@@ -3570,6 +3593,44 @@ fn strip_empty_replaced(text: &str) -> String {
                 parent.1 = true;
             }
             kept.push(line);
+        }
+    }
+    let mut out = kept.join("\n");
+    if text.ends_with('\n') {
+        out.push('\n');
+    }
+    out
+}
+
+/// `text` without the cells of lifted boxes that hold nothing, and what they hold outside the frame. A box that
+/// escapes a clip, in a subtree recorded in a region that reaches past that clip, has a cell in the recording where
+/// a build, which culls the box there, has none.
+fn strip_empty_cells(text: &str) -> String {
+    const EMPTY: [&str; 8] = [
+        "lifted",
+        "tab stops []",
+        "a11y []",
+        "children []",
+        "authors []",
+        "focusables []",
+        "bounds []",
+        "actions 0 focus None None asked false",
+    ];
+    let lines: Vec<&str> = text.lines().collect();
+    let mut kept: Vec<&str> = Vec::new();
+    let mut at = 0;
+    while at < lines.len() {
+        if lines[at..].starts_with(&EMPTY) {
+            if kept.last().is_some_and(|last| last.is_empty()) {
+                kept.pop();
+            }
+            at += EMPTY.len();
+            while lines.get(at).is_some_and(|line| line.starts_with(CELL_HANDLE)) {
+                at += 1;
+            }
+        } else {
+            kept.push(lines[at]);
+            at += 1;
         }
     }
     let mut out = kept.join("\n");
@@ -3706,10 +3767,57 @@ mod subtree_text_tests {
         assert!(difference(&shown, &built).is_some());
     }
 
+    /// A lifted cell that holds nothing, with the lines of what it holds outside the frame.
+    fn empty_cell(handles: &str) -> String {
+        format!(
+            "\nlifted\ntab stops []\na11y []\nchildren []\nauthors []\nfocusables []\nbounds []\nactions 0 focus None None asked false\n{handles}"
+        )
+    }
+
+    #[test]
+    fn an_empty_cell_of_a_region_goes_with_what_it_holds_outside_the_frame() {
+        // A build culls the box that has the cell and records nothing of it, the bounds of a text in it included.
+        let handles = "lifted handle text bounds None\nlifted handle scroll bounds Bounds\n";
+        let cell = empty_cell(handles);
+        let region = SubtreeText::new(true, &format!("Quad red\n{cell}"), &format!("Quad red\n{cell}"));
+        let build = strict("Quad red\n");
+        assert_eq!(difference(&region, &build), None);
+        assert_eq!(difference(&build, &region), None);
+
+        // And the handles of the subtree itself, which follow its cells, are kept.
+        let own = "handle text bounds Some\n";
+        let region = SubtreeText::new(true, &format!("Quad red\n{cell}{own}"), &format!("Quad red\n{cell}{own}"));
+        assert!(difference(&region, &strict("Quad red\n")).is_some());
+        assert_eq!(difference(&region, &strict(&format!("Quad red\n{own}"))), None);
+    }
+
     #[test]
     fn a_region_still_differs_in_what_a_build_has() {
         let region = region("");
         let build = strict("Quad red\nQuad blue\n");
         assert!(difference(&region, &build).is_some());
+    }
+}
+
+#[cfg(test)]
+mod relocation_region_tests {
+    use super::Relocation;
+    use crate::{Bounds, ContentMask, Pixels, point, px, size};
+
+    fn region_of(reach_height: f32) -> Bounds<Pixels> {
+        let ambient = ContentMask::from_bounds(Bounds::new(point(px(0.), px(0.)), size(px(100.), px(200.))));
+        let reach = Bounds::new(point(px(0.), px(0.)), size(px(10.), px(reach_height)));
+        Relocation::new(ambient, px(50.), reach, false).info.region
+    }
+
+    #[test]
+    fn a_root_that_reaches_further_than_the_overscan_records_a_region_the_overscan_bounds() {
+        // The trip on each side is 2 overscans, 2 clips and the reach, which counts the overscan at most.
+        let trip = 2. * 50. + 2. * 200. + 50.;
+        let tall = region_of(5_000.);
+        assert_eq!(tall.size.height, px(200. + 2. * trip));
+        assert_eq!(tall.origin.y, px(-trip));
+        assert_eq!(region_of(30.).size.height, px(200. + 2. * (2. * 50. + 2. * 200. + 30.)), "a root within the overscan counts all of it");
+        assert_eq!(region_of(50.).size.height, region_of(5_000.).size.height);
     }
 }

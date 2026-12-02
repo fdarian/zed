@@ -6699,6 +6699,7 @@ impl Window {
         if mask.is_rounded() && self.retained.relocation.is_some() {
             self.note_rounded_mask(mask);
         }
+        self.scroll_patch_note_clip();
         self.content_mask_stack.push(mask);
         let result = f(self);
         self.content_mask_stack.pop();
