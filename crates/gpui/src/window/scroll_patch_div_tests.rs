@@ -1198,23 +1198,30 @@ fn a_root_that_holds_an_escaped_box_is_written_while_it_stays_clipped_away(cx: &
     assert_the_same(&translated, &built, &counters, "roots that hold an escaped box");
 }
 
-/// A page scrolled down by 300 that holds only roots below the clip (the first at 120), as an owner that unmounts what is far
-/// does: they are recorded in a region that reaches 100 below the clip and 100 above it.
+/// How far past the clip a root is put before the region of its recording stops covering the clip: 2 overscans, 2 clips and
+/// the reach of the root past the clip (a row, as the roots are culled by the box they have) on each side.
+const REGION_TRIP: f32 = 2. * OVERSCAN + 2. * VIEW + ROW;
+
+/// A page scrolled down by 900 that holds only roots below the clip (the first at 120), as an owner that unmounts what is far
+/// does: they are recorded in a region that reaches [`REGION_TRIP`] below the clip and above it.
 fn roots_below(culls: bool) -> Page {
     let page = Page { culls, ..Page::standard() };
-    page.removed.borrow_mut().extend((0..ROWS).filter(|ix| !(14..=24).contains(ix)));
-    page.handle.set_offset(point(px(0.), px(-300.)));
+    page.removed.borrow_mut().extend((0..ROWS).filter(|ix| !(34..=44).contains(ix)));
+    page.handle.set_offset(point(px(0.), px(-900.)));
     page
 }
 
-/// The frames shown after 36 wheels of 4 that put the roots further down: after 25 of them the region of the recordings no
+/// The frames shown after 40 wheels of 12 that put the roots further down: after 36 of them the region of the recordings no
 /// longer covers the clip, and every root is still below it. Compared by the hitboxes that can be reached, as the verifier does.
 fn after_wheels_up(cx: &mut TestAppContext, page: Page, patch: bool) -> (Vec<String>, crate::ScrollPatchCounters) {
+    const WHEELS: usize = 40;
+    const BY: f32 = 12.;
+    assert!(WHEELS as f32 * BY > REGION_TRIP);
     let fixture = Fixture::open(cx, page);
     fixture.with_window(cx, |window| window.set_scroll_patch(patch));
-    let frames = (0..36)
+    let frames = (0..WHEELS)
         .map(|_| {
-            fixture.scroll(cx, 10., 12., -4.);
+            fixture.scroll(cx, 10., 12., -BY);
             fixture.with_window(cx, shown_reachable)
         })
         .collect();
@@ -1229,7 +1236,7 @@ fn region_misses(counters: &crate::ScrollPatchCounters) -> u64 {
 fn a_root_put_past_its_region_while_it_is_clipped_away_is_put_as_the_frame_built_whole_has_it(cx: &mut TestAppContext) {
     let (translated, counters) = after_wheels_up(cx, roots_below(true), true);
     let (built, _) = after_wheels_up(cx, roots_below(true), false);
-    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (36, 36, 0), "{counters:?}");
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (40, 40, 0), "{counters:?}");
     assert_eq!(region_misses(&counters), 0, "{counters:?}");
     assert_the_same(&translated, &built, &counters, "roots put past their region while clipped away");
 }
@@ -1245,14 +1252,14 @@ fn a_root_whose_reach_is_not_known_that_is_put_past_its_region_is_built(cx: &mut
 
 #[gpui::test]
 fn a_root_put_past_its_region_where_it_is_not_clipped_away_is_built(cx: &mut TestAppContext) {
-    // Wheels up, which put the roots that stand below the clip at the turn into view from above, are not a translate when
-    // the region of their recordings (100 around the clip) no longer covers the clip.
+    // A wheel that puts the roots in the clip further than the region of their recordings reaches past the clip
+    // ([`REGION_TRIP`]) leaves them clipped away, but they were not clipped away where they were: not a translate.
     let fixture = Fixture::open(cx, Page::standard());
     for _ in 0..6 {
         fixture.scroll(cx, 10., 12., 50.);
     }
     let before = fixture.counters(cx);
-    fixture.scroll(cx, 10., 12., 105.);
+    fixture.scroll(cx, 10., 12., REGION_TRIP + 70.);
     let counters = fixture.counters(cx);
     assert_eq!(counters.frames, before.frames + 1, "{counters:?}");
     assert_eq!(counters.patched, before.patched, "{before:?} {counters:?}");
