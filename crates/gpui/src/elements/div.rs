@@ -2168,6 +2168,7 @@ fn prepaint_unlifted_child(
     window: &mut Window,
     cx: &mut App,
 ) {
+    let mut tested = false;
     if let Some(outset) = child.cull_outset()
         && let Some(layout_id) = layout_id
         && !window.is_culling()
@@ -2182,10 +2183,11 @@ fn prepaint_unlifted_child(
             window.scroll_patch_note_child_root(culled);
             return;
         }
+        tested = true;
     }
     let kept = window.scroll_patch_keeps_run_places().then(|| {
         let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
-        window.scroll_patch_note_kept(is_root)
+        window.scroll_patch_note_kept(is_root, tested)
     });
     child.prepaint(window, cx);
     if let Some(kept) = kept {

@@ -68,6 +68,8 @@ struct Page {
     overscan: Option<f32>,
     /// The roots are left out of the frame when they are further than the overscan from the clip.
     culls: bool,
+    /// How far from the clip a root that culls is kept, past the box it draws in.
+    cull_outset: f32,
     /// The roots are held by a box taller than the scroller, as TanStack's are.
     spacer: bool,
     /// The box that holds them has a hitbox, or paints.
@@ -384,7 +386,7 @@ impl Page {
             row = row.relocatable(px(overscan));
         }
         if self.culls {
-            row = row.cull_outset(Some(Edges::all(px(0.))));
+            row = row.cull_outset(Some(Edges::all(px(self.cull_outset))));
         }
         if self.patchable {
             row = row.patchable();
@@ -541,6 +543,7 @@ impl Page {
             handle: ScrollHandle::new(),
             overscan: Some(OVERSCAN),
             culls: true,
+            cull_outset: 0.,
             spacer: true,
             spacer_hitbox: false,
             spacer_paints: false,
@@ -962,6 +965,84 @@ fn a_root_in_a_box_whose_recording_runs_out_is_built_where_it_is_by_the_translat
     assert!(counters.runs_rebuilt > 0, "{counters:?}");
     let (built, _) = after_wheels(cx, page(), false, &REGION_WHEELS);
     assert_the_same(&translated, &built, &counters, "roots in a box built when their regions run out");
+}
+
+/// Wheels that carry the roots down the page, out of the regions they were recorded in, and back.
+fn there_and_back() -> Vec<f32> {
+    std::iter::repeat_n(25., 40).chain(std::iter::repeat_n(-25., 40)).collect()
+}
+
+/// A page whose roots are kept as far as three views from the clip, which is further than the region they are recorded in reaches: a root
+/// runs out of it while it comes into the clip.
+fn far_kept_page(page: fn() -> Page) -> Page {
+    let mut page = page();
+    page.cull_outset = 3. * VIEW;
+    page
+}
+
+#[gpui::test]
+fn a_root_whose_recording_runs_out_clear_of_the_clip_is_left_where_it_is_put(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, flow_page());
+    for by in there_and_back() {
+        fixture.scroll(cx, 10., 12., by);
+    }
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (80, 80, 0), "{counters:?}");
+    assert_eq!(region_misses(&counters), 0, "{counters:?}");
+    assert_eq!(counters.reasons(ScrollPatchReason::Clip), 0, "{counters:?}");
+    assert!(counters.runs_apart > 0, "roots left the clip and their recordings ran out clear of it: {counters:?}");
+    assert_eq!(counters.runs_uncovered, 0, "no root that is clear of the clip was built: {counters:?}");
+    assert!(counters.runs_rebuilt > 0, "the culled roots that came into reach were: {counters:?}");
+    for decline in ScrollApplyDecline::ALL {
+        assert_eq!(counters.apply_declines(decline), 0, "{decline:?}: {counters:?}");
+    }
+}
+
+#[gpui::test]
+fn only_a_root_that_meets_the_clip_is_built_when_its_recording_runs_out(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, far_kept_page(flow_page));
+    let mut built = 0;
+    for by in there_and_back() {
+        fixture.scroll(cx, 10., 12., by);
+        let counters = fixture.counters(cx);
+        let top = f32::from(fixture.page.handle.offset().y);
+        let kept = (0..ROWS)
+            .filter(|ix| {
+                let at = *ix as f32 * ROW + top;
+                at + ROW + 3. * VIEW + 1. >= 0. && at - 3. * VIEW - 1. <= VIEW
+            })
+            .count() as u64;
+        assert!(counters.runs_uncovered - built <= kept, "a wheel of {by} built roots that culling would leave out: {counters:?}");
+        built = counters.runs_uncovered;
+    }
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (80, 80, 0), "{counters:?}");
+    assert_eq!(region_misses(&counters), 0, "{counters:?}");
+    assert!(counters.runs_uncovered > 0 && counters.runs_apart > 0, "{counters:?}");
+    assert!(counters.runs_uncovered < counters.runs_rebuilt, "the culled roots that came into reach were built too: {counters:?}");
+    for decline in ScrollApplyDecline::ALL {
+        assert_eq!(counters.apply_declines(decline), 0, "{decline:?}: {counters:?}");
+    }
+}
+
+#[gpui::test]
+fn roots_left_clear_of_the_clip_and_built_when_they_meet_it_are_the_frames_built_whole_under_the_verifier(cx: &mut TestAppContext) {
+    for page in [flow_page as fn() -> Page, column_page] {
+        for far in [false, true] {
+            let fixture = Fixture::open_with_builder(cx, if far { far_kept_page(page) } else { page() });
+            fixture.with_window(cx, |window| window.set_retention_verifier(Some(Rc::new(|_| String::new()))));
+            for by in there_and_back() {
+                fixture.scroll(cx, 10., 12., by);
+            }
+            let counters = fixture.counters(cx);
+            fixture.with_window(cx, |window| {
+                assert_eq!(window.retention_mismatches(), &[] as &[String], "{counters:?}");
+                assert!(window.retained_counters().verified >= counters.patched, "every translate was checked");
+            });
+            assert!(counters.runs_rebuilt > 0 && counters.mispredicted == 0, "{counters:?}");
+            assert_eq!(region_misses(&counters), 0, "{counters:?}");
+        }
+    }
 }
 
 #[gpui::test]

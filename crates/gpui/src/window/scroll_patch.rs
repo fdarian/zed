@@ -386,6 +386,12 @@ pub struct ScrollPatchCounters {
     /// The roots of a `div` scroller that those frames built again where they were, because the scroll put a culled one into reach
     /// (see [`Window::set_scroll_patch_builder`]). Not counted in `rows_built`.
     pub runs_rebuilt: u64,
+    /// Of those, the roots whose recording ran out of the region it was made for or whose clip was not the one it was recorded under,
+    /// where culling would keep them: the others came into reach out of culling.
+    pub runs_uncovered: u64,
+    /// The roots whose recording does not cover where the scroll put them and that stayed clear of the clip, which the frames moved as
+    /// they were and did not build.
+    pub runs_apart: u64,
     /// The presentations whose damage carried a shift (see [`crate::FrameDamage`]), not the copies made: a platform
     /// may draw such a frame whole (a window that is not opaque, a composed window, a target that is not valid, a
     /// shift that does not fit the target).
@@ -1003,6 +1009,10 @@ struct Prediction {
     /// For the scroll of a `div`: the culled roots that the scroll puts into reach, which the frame builds where they are. They are
     /// in neither `deltas` nor `leaving`.
     rebuilding: Vec<GlobalElementId>,
+    /// For the scroll of a `div`: those of `rebuilding` that are not culled roots coming into reach but roots whose recording runs out where
+    /// the scroll puts them, and how many such roots the scroll leaves as they are because culling would leave them out there.
+    uncovered: Vec<GlobalElementId>,
+    apart: usize,
 }
 
 pub(crate) type ScrollPatchGate = Rc<dyn Fn(&Window, &App, Option<crate::ScrollKey>) -> Option<ScrollPatchReason>>;
@@ -1856,6 +1866,8 @@ impl Window {
                 entering: Vec::new(),
                 leaving: Vec::new(),
                 rebuilding: Vec::new(),
+                uncovered: Vec::new(),
+                apart: 0,
             }),
         }
     }
@@ -1959,8 +1971,12 @@ struct MembershipPlan {
     entering: Vec<EnterIn>,
     /// The culled roots of a `div` scroller that are built where they are.
     rebuilding: Vec<RunAgain>,
-    /// How many there are, which a build that fails or declines does not change.
+    /// How many there are, which a build that fails or declines does not change, and how many of them are roots whose recording ran
+    /// out and not culled ones that came into reach.
     runs_rebuilt: usize,
+    runs_uncovered: usize,
+    /// The roots whose recording does not cover where the scroll puts them, and that it puts clear of the clip, as they are.
+    runs_apart: usize,
     /// The hitboxes of a `div` scroller's content that no root holds, and where the scroll puts each.
     scrolled_hitboxes: Vec<(HitboxId, Hitbox)>,
     /// What each row of the frame shown gave the accessibility tree and what the translate does to it,
@@ -2840,6 +2856,8 @@ impl Window {
         let rows_removed = membership.removed as u64;
         self.scroll_patch.counters.rows_rebuilt += membership.rebuilt as u64;
         self.scroll_patch.counters.runs_rebuilt += membership.runs_rebuilt as u64;
+        self.scroll_patch.counters.runs_uncovered += membership.runs_uncovered as u64;
+        self.scroll_patch.counters.runs_apart += membership.runs_apart as u64;
         if rows_removed != 0 || !built.is_empty() {
             let mut splices = membership.removals;
             let mut units = Vec::new();

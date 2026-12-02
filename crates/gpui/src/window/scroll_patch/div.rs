@@ -115,12 +115,34 @@ pub(super) fn move_with_the_content(operation: &mut PaintOperation, delta: Point
     }
 }
 
+/// Where culling looked for a child, in window space, and the clip it compared them with: what a scroll that moves the content has
+/// to find still apart from the clip for culling to leave the child out of a frame built at the new offset.
+pub(super) struct Reaches {
+    reaches: Vec<Bounds<Pixels>>,
+    mask: Bounds<Pixels>,
+}
+
+impl Reaches {
+    /// What culling measures a child by: its box, and what is painted below it. A child that was not culled has both only when its box
+    /// was clear of the clip and the owner said where the rest of it paints.
+    const MEASURES: usize = 2;
+
+    /// Whether culling would leave the child out of a frame that has the content moved by `shift`.
+    fn stays_apart(&self, shift: Point<Pixels>) -> bool {
+        self.reaches.iter().all(|reach| reach_is_apart_from_mask(self.mask, Bounds::new(reach.origin + shift, reach.size)))
+    }
+
+    fn shift(&mut self, shift: Point<Pixels>) {
+        for reach in &mut self.reaches {
+            reach.origin += shift;
+        }
+    }
+}
+
 /// A child that culling left out of the frame: what it measured it against, which a scroll that moves the content
 /// has to find still apart from the clip.
 pub(super) struct Culled {
-    /// Where culling looked for the child, in window space, and the clip it compared them with.
-    reaches: Vec<Bounds<Pixels>>,
-    mask: Bounds<Pixels>,
+    reaches: Reaches,
     /// The root of the child, when the child is a relocatable root that is the one run its culled prepaint left, and the scroller
     /// captured the surroundings it was prepainted in ([`DivFrame::places`]).
     run: Option<GlobalElementId>,
@@ -131,6 +153,9 @@ pub(super) struct Culled {
 pub(super) struct RunPlace {
     prepaint: Rc<RowSurroundings>,
     paint: Option<Rc<RowSurroundings>>,
+    /// What culling measured the root against when it was kept, if it measured both ways: the scroll that puts the root clear of the clip
+    /// leaves it as the frame built whole leaves a root that is replayed there, a run that paints nothing.
+    reaches: Option<Reaches>,
 }
 
 impl DivFrame {
@@ -139,12 +164,14 @@ impl DivFrame {
         let place = self.places.get(run)?;
         Some((place.prepaint.clone(), place.paint.clone()?))
     }
-}
 
-impl Culled {
-    /// Whether culling would leave the child out of a frame that has the content moved by `shift`.
-    fn stays_apart(&self, shift: Point<Pixels>) -> bool {
-        self.reaches.iter().all(|reach| reach_is_apart_from_mask(self.mask, Bounds::new(reach.origin + shift, reach.size)))
+    /// Whether culling would leave the root `run` out of a frame that has the content moved by `shift`, as far as the scroller knows.
+    fn run_stays_apart(&self, run: &GlobalElementId, shift: Point<Pixels>) -> bool {
+        let reaches = match self.culled.iter().find(|culled| culled.run.as_ref() == Some(run)) {
+            Some(culled) => Some(&culled.reaches),
+            None => self.places.get(run).and_then(|place| place.reaches.as_ref()),
+        };
+        reaches.is_some_and(|reaches| reaches.stays_apart(shift))
     }
 }
 
@@ -168,6 +195,10 @@ impl CullTrace {
     pub(super) fn note(&mut self, reach: Bounds<Pixels>) {
         self.reaches.push(reach);
     }
+
+    fn take(&mut self) -> Reaches {
+        Reaches { reaches: mem::take(&mut self.reaches), mask: self.mask }
+    }
 }
 
 /// Which phase of the frame the surroundings of a root are captured in.
@@ -187,6 +218,8 @@ struct ChildRoot {
     runs: usize,
     /// The surroundings the child is prepainted in, captured when it is a relocatable root and a builder is installed.
     surroundings: Option<Rc<RowSurroundings>>,
+    /// What culling measured a child that it kept against.
+    reaches: Option<Reaches>,
 }
 
 /// A scroller that is a `div` as the frame shown has it.
@@ -463,16 +496,15 @@ impl Window {
         if frame.cull.reaches.is_empty() || self.retained.relocation.is_some() {
             return ChildMark(None);
         }
-        let reaches = mem::take(&mut frame.cull.reaches);
-        let mask = frame.cull.mask;
+        let reaches = frame.cull.take();
         let runs = frame.runs.len();
         let Some(open) = frame.open.last_mut().filter(|open| open.div) else {
             return ChildMark(None);
         };
-        open.culled.push(Culled { reaches, mask, run: None });
+        open.culled.push(Culled { reaches, run: None });
         let culled = open.culled.len() - 1;
         let surroundings = if root && self.scroll_patch.builder.is_some() { self.run_surroundings(Place::Prepaint) } else { None };
-        ChildMark(Some(ChildRoot { culled: Some(culled), runs, surroundings }))
+        ChildMark(Some(ChildRoot { culled: Some(culled), runs, surroundings, reaches: None }))
     }
 
     /// Whether the roots of the scroller that is a `div` and is open are kept with the surroundings they are built in: the owner can
@@ -485,11 +517,13 @@ impl Window {
     }
 
     /// A child of the scroller that is a `div` that culling did not leave out is about to be prepainted. `root` says it is a relocatable
-    /// root, whose surroundings are kept for a builder to build it in when its recording runs out of its region.
-    pub(crate) fn scroll_patch_note_kept(&mut self, root: bool) -> ChildMark {
+    /// root, whose surroundings are kept for a builder to build it in when its recording runs out of its region. `tested` says culling
+    /// looked at the child, and what it measured is what a scroll that puts the child clear of the clip is judged by.
+    pub(crate) fn scroll_patch_note_kept(&mut self, root: bool, tested: bool) -> ChildMark {
         let runs = self.next_frame.scroll.runs.len();
         let surroundings = if root { self.run_surroundings(Place::Prepaint) } else { None };
-        ChildMark(Some(ChildRoot { culled: None, runs, surroundings }))
+        let reaches = (tested && root).then(|| self.next_frame.scroll.cull.take()).filter(|reaches| reaches.reaches.len() == Reaches::MEASURES);
+        ChildMark(Some(ChildRoot { culled: None, runs, surroundings, reaches }))
     }
 
     /// The child `mark` is of was prepainted: when it left exactly one run, that is its own (empty if it was culled, as the root was),
@@ -497,6 +531,7 @@ impl Window {
     pub(crate) fn scroll_patch_note_child_root(&mut self, mark: ChildMark) {
         let Some(child) = mark.0 else { return };
         let Some(prepaint) = child.surroundings else { return };
+        let reaches = child.reaches;
         let frame = &mut self.next_frame.scroll;
         if frame.runs.len() != child.runs + 1 {
             return;
@@ -506,7 +541,7 @@ impl Window {
             if let Some(culled) = child.culled.and_then(|entry| open.culled.get_mut(entry)) {
                 culled.run = Some(run.clone());
             }
-            open.places.insert(run, RunPlace { prepaint, paint: None });
+            open.places.insert(run, RunPlace { prepaint, paint: None, reaches });
         }
     }
 
@@ -670,7 +705,7 @@ impl Window {
 
         // A culled root that comes into reach is built where it is, if the owner knows how to build it; any other child that does holds the frame.
         let mut rebuilding = Vec::new();
-        for culled in div.culled.iter().filter(|culled| !culled.stays_apart(shift)) {
+        for culled in div.culled.iter().filter(|culled| !culled.reaches.stays_apart(shift)) {
             match culled.run.as_ref().filter(|run| self.run_is_buildable(div, run, cx)) {
                 Some(run) => rebuilding.push(run.clone()),
                 None => held.cause(ScrollPatchCause::Entered),
@@ -692,18 +727,27 @@ impl Window {
             })
             .collect();
         // A root whose recording does not cover where the scroll puts it, or whose clip is not the one it was recorded under, is built
-        // there, as a row of a list is. A culled one that stays apart is not: it is not in reach, and what it holds is not what is built.
-        let outside: FxHashSet<&GlobalElementId> = places
-            .iter()
-            .filter(|(run, _, place)| {
-                matches!(place, Err(ScrollMiss::Region(_) | ScrollMiss::Clip))
-                    && !div.culled.iter().any(|culled| culled.run.as_ref() == Some(&run.id))
-                    && self.run_is_buildable(div, &run.id, cx)
-            })
-            .map(|(run, ..)| &run.id)
-            .collect();
-        rebuilding.extend(outside.iter().map(|id| (*id).clone()));
-        places.retain(|(run, ..)| !outside.contains(&run.id));
+        // there, as a row of a list is, when culling would keep it there. One that culling would leave out is not: nothing of it is in
+        // reach, so what its recording lacks is not seen, and it is put where it is clipped away, as a frame built whole replays a root that
+        // is culled. A culled one that stays apart is not built either: it is not in reach, and what it holds is not what is built.
+        let mut uncovered: Vec<GlobalElementId> = Vec::new();
+        let mut apart = 0;
+        places.retain_mut(|(run, _, place)| {
+            if !matches!(place, Err(ScrollMiss::Region(_) | ScrollMiss::Clip)) {
+                return true;
+            }
+            if div.run_stays_apart(&run.id, shift) {
+                *place = Ok(());
+                apart += 1;
+                return true;
+            }
+            let builds = !div.culled.iter().any(|culled| culled.run.as_ref() == Some(&run.id)) && self.run_is_buildable(div, &run.id, cx);
+            if builds {
+                uncovered.push(run.id.clone());
+            }
+            !builds
+        });
+        rebuilding.extend(uncovered.iter().cloned());
         if places.is_empty() && rebuilding.is_empty() {
             held.cause(ScrollPatchCause::NoRun);
         }
@@ -790,6 +834,8 @@ impl Window {
                 entering,
                 leaving,
                 rebuilding,
+                uncovered,
+                apart,
             }),
         }
     }
@@ -840,7 +886,7 @@ impl Window {
         }
         let places = self.hitbox_places();
         let mut moves = Vec::new();
-        let mut membership = MembershipPlan::default();
+        let mut membership = MembershipPlan { runs_apart: prediction.apart, ..MembershipPlan::default() };
         for (index, run) in self.div_runs(div.id) {
             if prediction.leaving.contains(&run.id) {
                 let part = self
@@ -858,6 +904,7 @@ impl Window {
                 membership.removals.push(removal);
                 membership.rebuilding.push(again);
                 membership.runs_rebuilt += 1;
+                membership.runs_uncovered += usize::from(prediction.uncovered.contains(&run.id));
                 continue;
             }
             moves.push(self.plan_run_move(index, run, prediction.shift, Some(&places))?);
@@ -925,11 +972,22 @@ impl Window {
         let shift = prediction.shift;
         // A root that was built again is not culled any more: it is a run like the others, and is built again where it is if its recording
         // runs out, from the surroundings the frame built whole captured.
-        div.culled.retain(|culled| culled.run.as_ref().is_none_or(|run| !prediction.rebuilding.contains(run)));
+        let (built, culled): (Vec<Culled>, Vec<Culled>) =
+            mem::take(&mut div.culled).into_iter().partition(|culled| culled.run.as_ref().is_some_and(|run| prediction.rebuilding.contains(run)));
+        div.culled = culled;
+        // What the root was culled by is what a recording that runs out is judged by while it is kept.
+        for entry in built {
+            if let Some(place) = entry.run.as_ref().and_then(|run| div.places.get_mut(run)) {
+                place.reaches = Some(entry.reaches);
+            }
+        }
         // What culling measured the children against moved with the content, which the next scroll is judged from.
         for culled in &mut div.culled {
-            for reach in &mut culled.reaches {
-                reach.origin += shift;
+            culled.reaches.shift(shift);
+        }
+        for place in div.places.values_mut() {
+            if let Some(reaches) = &mut place.reaches {
+                reaches.shift(shift);
             }
         }
         div.scrolled = offset;

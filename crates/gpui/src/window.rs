@@ -5224,7 +5224,6 @@ impl Window {
     ) -> bool {
         let mask = self.content_mask().bounds;
         let slack = px(1.);
-        let scale_factor = self.scale_factor();
         let tracing = self.scroll_patch_begin_cull(mask);
         let Some(space) = self.outset_space(layout_id, bounds) else {
             return false;
@@ -5244,25 +5243,32 @@ impl Window {
         // Most children are inside the mask, and their own box says so before anything below
         // them is looked at.
         if !apart(reach) {
+            // A scroll that moves the content is judged by the same two tests, so the second is made for a child it keeps a record of.
+            if tracing && self.scroll_patch_keeps_run_places() {
+                if let Some(extent) = self.cull_extent_reach(layout_id, &space, outset) {
+                    self.scroll_patch_note_cull_reach(extent);
+                }
+            }
             return false;
         }
-        let snapped_offset = self.pixel_snap_point(self.element_offset());
-        let Some(extent) = self
-            .layout_engine
-            .as_mut()
-            .unwrap()
-            .painted_extent(layout_id, scale_factor)
-        else {
+        let Some(extent) = self.cull_extent_reach(layout_id, &space, outset) else {
             return false;
         };
-        let mut extent = extent;
-        extent.origin += snapped_offset;
-        let extent = inflate(self.bounds_in_window(extent));
         self.note_cull_reach(extent);
         if tracing {
             self.scroll_patch_note_cull_reach(extent);
         }
         apart(extent)
+    }
+
+    /// Where what is painted below the layout node `layout_id` reaches in the window, which the second test of
+    /// [`Self::lies_outside_the_mask`] compares with the content mask: `None` when it is not known.
+    fn cull_extent_reach(&mut self, layout_id: LayoutId, space: &OutsetSpace, outset: Edges<Pixels>) -> Option<Bounds<Pixels>> {
+        let snapped_offset = self.pixel_snap_point(self.element_offset());
+        let scale_factor = self.scale_factor();
+        let mut extent = self.layout_engine.as_mut().unwrap().painted_extent(layout_id, scale_factor)?;
+        extent.origin += snapped_offset;
+        Some(space.inflate(self.bounds_in_window(extent), outset, px(1.)))
     }
 
     /// How many layout-only passes this window has run, see [`Window::draw_if_dirty`].
