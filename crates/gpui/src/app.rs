@@ -471,6 +471,15 @@ impl SystemWindowTabController {
         }
     }
 
+    /// [`Self::init_visible`] for a caller that has to ask a window for the visibility: it is
+    /// asked only if no window has set it yet, since a value set already is never replaced. On
+    /// macOS the first ask makes AppKit build the window's tab group, which takes milliseconds.
+    pub fn init_visible_with(cx: &mut App, visible: impl FnOnce() -> bool) {
+        if cx.global::<SystemWindowTabController>().visible.is_none() {
+            Self::init_visible(cx, visible());
+        }
+    }
+
     /// Get the visibility of the system window tab controller.
     pub fn is_visible(&self) -> bool {
         self.visible.unwrap_or(false)
