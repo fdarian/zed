@@ -921,6 +921,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_caret_layer(&self, layer: Option<crate::CaretLayer>) {
         let _ = layer;
     }
+    /// Lets the platform give back the spare drawables its swap chain holds once the window has
+    /// presented no frame for a second, while the window keeps showing its last frame (see
+    /// [`Window::set_release_idle_drawables`](crate::Window::set_release_idle_drawables)). Off by
+    /// default; a platform whose swap chain holds nothing it could give back ignores it.
+    fn set_release_idle_drawables(&self, enabled: bool) {
+        let _ = enabled;
+    }
     /// Draws a frame that has native surfaces (see [`NativeSurface`](crate::NativeSurface)): the GPUI layers each
     /// draw the primitives of `scene` in their order range, the native layers are placed between
     /// them, bottom to top. Every frame lists every layer: a layer missing from a frame no longer

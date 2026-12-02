@@ -391,6 +391,46 @@ impl MetalRenderer {
         drop(layer.next_drawable());
     }
 
+    /// Gives back the drawables the layer pools beyond the one on screen, for a window that has
+    /// presented nothing for a while. The layer keeps showing the drawable it last presented (it is
+    /// the layer's contents) and nothing is presented here, so the picture does not change, unlike
+    /// `release_drawables`, whose presented 1x1 frame blanks a layer that is hidden anyway. A layer
+    /// keeps the drawables it handed out until it is asked for one at another size, and drops the
+    /// idle ones then: shrinking the size and asking once drops the pool, and the size is put back
+    /// for the next frame, which asks for one drawable of the window's size.
+    pub fn trim_idle_drawables(&mut self) {
+        let Some(layer) = &self.layer else {
+            return;
+        };
+        let size = layer.drawable_size();
+        let small = NSSize {
+            width: 1.,
+            height: 1.,
+        };
+        unsafe {
+            let _: () = msg_send![layer.as_ref(), setDrawableSize: small];
+        }
+        objc::rc::autoreleasepool(|| {
+            let _ = layer.next_drawable();
+        });
+        unsafe {
+            let _: () = msg_send![layer.as_ref(), setDrawableSize: NSSize {
+                width: size.width,
+                height: size.height,
+            }];
+        }
+    }
+
+    /// The object the layer shows (the drawable it presented last, which stays on screen until another
+    /// one is presented), null if it has presented none.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn layer_contents(&self) -> *mut objc::runtime::Object {
+        let Some(layer) = &self.layer else {
+            return ptr::null_mut();
+        };
+        unsafe { msg_send![layer.as_ref(), contents] }
+    }
+
     /// How many frames `draw_orders` took a drawable of the layer for.
     #[cfg(any(test, feature = "test-support"))]
     pub fn drawn_frames(&self) -> usize {

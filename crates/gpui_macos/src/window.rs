@@ -80,6 +80,9 @@ mod caret_layer;
 mod composition;
 #[cfg(any(test, feature = "test-support"))]
 pub use composition::overlay_drawn_frames;
+mod idle_drawables;
+#[cfg(any(test, feature = "test-support"))]
+pub use idle_drawables::idle_drawable_trims;
 mod kind;
 
 const WINDOW_STATE_IVAR: &str = "windowState";
@@ -666,6 +669,7 @@ struct MacWindowState {
     last_eager_step: Option<Instant>,
     /// The state's own `Arc`, set right after it is built; `STARTED_LINKS` holds it.
     self_handle: Weak<Mutex<MacWindowState>>,
+    idle_drawables: idle_drawables::IdleDrawables,
     renderer: renderer::Renderer,
     composition: composition::MacComposition,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
@@ -1222,6 +1226,7 @@ impl MacWindow {
                 first_step_pending: false,
                 last_eager_step: None,
                 self_handle: Weak::new(),
+                idle_drawables: Default::default(),
                 composition: composition::MacComposition::new(renderer_context.clone()),
                 renderer: renderer::new_renderer(
                     renderer_context,
@@ -2228,11 +2233,17 @@ impl PlatformWindow for MacWindow {
     fn draw(&self, scene: &gpui::Scene) {
         let mut this = self.0.lock();
         this.renderer.draw(scene);
+        idle_drawables::presented(&mut this);
     }
 
     fn draw_with_damage(&self, scene: &gpui::Scene, damage: Option<gpui::FrameDamage>, hidden_quads: &[usize]) {
         let mut this = self.0.lock();
         this.renderer.draw_with_damage(scene, damage, hidden_quads);
+        idle_drawables::presented(&mut this);
+    }
+
+    fn set_release_idle_drawables(&self, enabled: bool) {
+        self.0.lock().idle_drawables.enabled = enabled;
     }
 
     fn draws_hidden_quads(&self) -> bool {

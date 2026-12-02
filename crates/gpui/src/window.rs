@@ -5011,6 +5011,17 @@ impl Window {
         }
     }
 
+    /// Gives back the spare drawables of the window's swap chain once it has presented no frame
+    /// for a second, off by default. The window keeps showing its last frame; the next frame asks
+    /// for a drawable again, which costs a little CPU on the first frame after the idle spell.
+    /// Only the macOS Metal backend has anything to give back (a layer keeps three drawables of
+    /// the window's size after a burst of frames, one of which is the picture on screen); other
+    /// platforms ignore it. The check is one deferred task per burst of frames, never a timer
+    /// that runs while the window is idle.
+    pub fn set_release_idle_drawables(&mut self, enabled: bool) {
+        self.platform_window.set_release_idle_drawables(enabled);
+    }
+
     /// Whether [`Window::set_dom_hit_testing`] is on.
     pub fn dom_hit_testing(&self) -> bool {
         self.dom_hit_testing
@@ -12498,6 +12509,21 @@ pub fn outline(
 #[cfg(test)]
 mod tests {
     use super::point_in_rounded_rect;
+
+    #[crate::test]
+    fn release_idle_drawables_is_off_until_a_window_asks_and_reaches_the_platform(
+        cx: &mut crate::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let platform_state = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.platform_window.as_test().unwrap().release_idle_drawables())
+        };
+        assert!(!platform_state(cx), "off by default");
+        cx.update(|window, _| window.set_release_idle_drawables(true));
+        assert!(platform_state(cx));
+        cx.update(|window, _| window.set_release_idle_drawables(false));
+        assert!(!platform_state(cx));
+    }
 
     #[test]
     fn sorting_by_a_distinct_key_in_place_agrees_with_the_standard_sort() {

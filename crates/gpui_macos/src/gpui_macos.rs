@@ -72,7 +72,7 @@ pub use text_system::MacTextSystem;
 pub use display::{MacDisplay, MacScreen};
 pub use platform::{MacPlatform, PumpOutcome, pump_app_nonblocking};
 #[cfg(any(test, feature = "test-support"))]
-pub use window::overlay_drawn_frames;
+pub use window::{idle_drawable_trims, overlay_drawn_frames};
 #[cfg(any(test, feature = "test-support"))]
 pub use run_loop_wake::post_event_on_event_thread;
 pub use run_loop_wake::{run_loop_pumped, set_run_loop_wake_hook};
