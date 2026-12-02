@@ -156,6 +156,10 @@ pub struct MetalRenderer {
     /// How many frames `draw_orders` took a drawable for, for tests.
     #[cfg(any(test, feature = "test-support"))]
     drawn_frames: usize,
+    /// The drawable of the last frame drawn and its command buffer, for a test that reads the
+    /// picture back after the layer's pool was trimmed.
+    #[cfg(test)]
+    last_presented: Option<(metal::MetalDrawable, metal::CommandBuffer)>,
     /// Draws every quad, the partial-redraw clear quad included, with the full quad pipeline, as
     /// the reference for the plain pipeline's tests.
     #[cfg(test)]
@@ -319,6 +323,8 @@ impl MetalRenderer {
             headless_render_target: None,
             #[cfg(any(test, feature = "test-support"))]
             drawn_frames: 0,
+            #[cfg(test)]
+            last_presented: None,
             #[cfg(test)]
             full_quads_only: false,
             #[cfg(test)]
@@ -600,6 +606,10 @@ impl MetalRenderer {
                 started.elapsed().as_secs_f64() * 1e3,
                 &label,
             );
+        }
+        #[cfg(test)]
+        {
+            self.last_presented = Some((drawable.to_owned(), command_buffer.to_owned()));
         }
         if self.presents_with_transaction {
             command_buffer.commit();
@@ -4414,6 +4424,43 @@ mod tests {
     use std::sync::Arc;
 
     const SIZE: f32 = 40.;
+
+    /// The picture of the last frame drawn, read from the drawable that was presented.
+    fn presented_image(renderer: &MetalRenderer) -> RgbaImage {
+        let (drawable, command_buffer) = renderer.last_presented.as_ref().expect("a frame was drawn");
+        command_buffer.wait_until_completed();
+        super::read_texture_to_image(drawable.texture()).expect("the texture reads back")
+    }
+
+    #[test]
+    fn trimming_the_idle_drawables_leaves_the_presented_frame_as_it_was() {
+        let mut renderer = MetalRenderer::new(Arc::new(Mutex::new(InstanceBufferPool::default())), false);
+        renderer.update_drawable_size(size(DevicePixels(SIZE as i32), DevicePixels(SIZE as i32)));
+        let mut scene = Scene::default();
+        scene.insert_primitive(quad(gpui::hsla(0., 1., 0.5, 1.), Edges::all(Hsla::default()), 0.));
+        scene.finish();
+        // Enough frames for the layer to have handed out its whole pool.
+        for _ in 0..4 {
+            renderer.draw(&scene);
+        }
+        let before = presented_image(&renderer);
+        assert!(before.as_raw().iter().any(|byte| *byte != 0), "the frame has pixels");
+        assert_eq!(before.get_pixel(20, 20).0, [255, 0, 0, 255], "the frame is the known color");
+
+        renderer.trim_idle_drawables();
+        assert_eq!(presented_image(&renderer).as_raw(), before.as_raw(), "the presented frame is untouched");
+        let layer = renderer.layer().expect("a layer-backed renderer");
+        assert_eq!(
+            (layer.drawable_size().width, layer.drawable_size().height),
+            (SIZE as f64, SIZE as f64),
+            "the layer is put back to the window's size"
+        );
+
+        let drawn = renderer.drawn_frames();
+        renderer.draw(&scene);
+        assert_eq!(renderer.drawn_frames(), drawn + 1, "a frame after the trim gets a drawable");
+        assert_eq!(presented_image(&renderer).as_raw(), before.as_raw());
+    }
 
     fn render(scene: &mut Scene) -> image::RgbaImage {
         scene.finish();

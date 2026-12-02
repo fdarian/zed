@@ -5,9 +5,11 @@
 //! without a frame, once and not again until it presents another, and keeps its drawable size and
 //! its contents (the layer's image queue, which holds the frame on screen) through it.
 //!
-//! The window is never shown, so the test cannot read what is on screen: what it can see of "the
-//! window keeps showing its frame" is that the layer's contents are never nil and that nothing is
-//! presented by the trim.
+//! The window is never shown, and the layer's contents are a `CAImageQueue`, not pixels: what this
+//! test can see of "the window keeps showing its frame" is that the contents are never nil. That the
+//! presented frame's pixels are untouched by a trim is
+//! `trimming_the_idle_drawables_leaves_the_presented_frame_as_it_was` in gpui_apple, which reads the
+//! presented drawable's texture back.
 #![cfg(target_os = "macos")]
 
 use std::{ffi::c_void, time::Duration};
