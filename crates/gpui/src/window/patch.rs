@@ -99,13 +99,17 @@ pub enum PatchDecline {
     /// that the frame would show it: its offset has to clamp, or it paints a scrollbar whose thumb
     /// changes.
     ScrollExtent,
+    /// A root that holds a running transition lies wholly outside the content mask it was recorded under (a scroll took it
+    /// out of its scroller's clip, or it was recorded there within the overscan), see [`Window::patch_blocker_while_running`]:
+    /// a frame built whole culls it and leaves out the operations that the clip hides, which a patch would write into the log.
+    OutsideClip,
     /// The embedder refused the patch.
     Rejected,
 }
 
 impl PatchDecline {
     /// Every reason.
-    pub const ALL: [PatchDecline; 17] = [
+    pub const ALL: [PatchDecline; 18] = [
         PatchDecline::PendingView,
         PatchDecline::Refreshing,
         PatchDecline::UnknownUnit,
@@ -122,6 +126,7 @@ impl PatchDecline {
         PatchDecline::Registrations,
         PatchDecline::Operations,
         PatchDecline::ScrollExtent,
+        PatchDecline::OutsideClip,
         PatchDecline::Rejected,
     ];
 
@@ -340,6 +345,16 @@ pub(crate) struct PatchUnit {
 impl PatchUnit {
     pub(crate) fn name(&self) -> &ElementId {
         &self.name
+    }
+
+    /// The content mask the root is painted under, when it is a plain one: no transform is around it, so that the mask is
+    /// in the space of the window.
+    fn recorded_content_mask(&self) -> Option<ContentMask<Pixels>> {
+        let surroundings = match &self.placement {
+            Placement::InPlace => &self.prepaint,
+            Placement::Deferred { paint } => paint.as_ref()?,
+        };
+        surroundings.transforms.is_empty().then(|| surroundings.content_mask.clone())
     }
 
     /// Notes that a frame replayed the root, under the dispatch node and hitbox that are open now: a patch
@@ -909,6 +924,32 @@ impl Window {
             _ if self.rendered_frame.relocated.contains(id) => Some(PatchDecline::Relocated),
             _ => Some(PatchDecline::UnknownUnit),
         }
+    }
+
+    /// [`Self::patch_blocker`] for a root that holds a running transition, which is also [`PatchDecline::OutsideClip`] when the
+    /// frame has the root wholly outside the content mask it was recorded under. The embedder says that the root runs, as gpui
+    /// does not know: a root that is idle and outside its clip (a row of the overdraw that data updates) is patched as any other.
+    pub fn patch_blocker_while_running(&self, id: &ElementId) -> Option<PatchDecline> {
+        match self.rendered_frame.patchable.get(id) {
+            Some(Some(unit)) if self.lies_outside_its_clip(unit) => Some(PatchDecline::OutsideClip),
+            _ => self.patch_blocker(id),
+        }
+    }
+
+    /// Whether the frame has `unit` wholly outside the content mask it was recorded under: a scroll took it out of its
+    /// scroller's clip, or it was recorded there within the overscan. A frame built whole culls it, or paints none of it,
+    /// where a patch paints every operation of the root and puts them where the frame has the root, so the operations that
+    /// the mask hides land in the log: the verifier compares the log, and the picture is the same either way. A root that may
+    /// lay out again ([`Retained::patchable_relayout`]) is not asked: a scroller's anchor, which a patch of a root above the
+    /// view keeps in place, is one such patch, and it is the owner's.
+    ///
+    /// Read from what gpui has current outside a draw, the place the recording was made at and how far since a scroll
+    /// moved it, and not from what an owner painted: the latter is not updated for a root that was culled.
+    fn lies_outside_its_clip(&self, unit: &PatchUnit) -> bool {
+        let Some(mask) = unit.recorded_content_mask().filter(|_| !unit.relayout) else {
+            return false;
+        };
+        self.peek_element_state(&unit.id, |state: &RetainedState| state.lies_outside(&mask, unit.cull_outset)).unwrap_or(false)
     }
 
     /// Lays out and prepaints, ahead of the draw, the retained roots that the next draw will paint

@@ -1226,13 +1226,22 @@ impl Hitbox {
         Some(moved)
     }
 
-    /// The hitbox as text, for comparing the frames of two builds of the same subtree.
+    /// The hitbox as text, for comparing the frames of two builds of the same subtree. A rounded content
+    /// mask is left out where the hitbox is clear of its corners, as the primitives of a subtree are
+    /// (`without_arcs_if_clear`): a replay of a recording made in a region puts the hitbox under the
+    /// rectangle of the mask, and a pointer on a hitbox that touches no corner square is cut by the
+    /// same straight edges either way (`contains_point`).
     pub(crate) fn describe(&self) -> String {
+        let mut content_mask = self.content_mask.clone();
+        if content_mask.is_rounded() && content_mask.is_clear_of_rounded_corners(self.window_bounds()) {
+            content_mask.corner_radii = Corners::default();
+            content_mask.corner_radii_y = Corners::default();
+        }
         format!(
             "{:?} {:?} {:?} {:?} {:?} clip {:?} exact {} space {:?} local clip {:?}",
             self.identity,
             self.bounds,
-            self.content_mask,
+            content_mask,
             self.behavior,
             self.corner_radii,
             self.clip,
@@ -15061,6 +15070,29 @@ mod tests {
         assert!(mask.is_clear_of_rounded_corners(at(6., 7.5)));
         assert!(mask.is_clear_of_rounded_corners(at(95., 1.)));
         assert!(mask.is_clear_of_rounded_corners(at(95., 8.)));
+    }
+
+    #[test]
+    fn a_hitbox_is_described_without_the_radii_of_a_mask_whose_corners_it_does_not_reach() {
+        let rounded = mask(0., 0., 100., 100., (12., 12.));
+        let hitbox = |x: f32, y: f32| Hitbox {
+            id: HitboxId(0),
+            bounds: Bounds::new(point(px(x), px(y)), size(px(40.), px(20.))),
+            content_mask: rounded.clone(),
+            behavior: HitboxBehavior::Normal,
+            corner_radii: CornerRadii::default(),
+            identity: None,
+            parent: None,
+            clip: None,
+            exact_clips: None,
+            unclipped: false,
+            space: None,
+            local_clip: None,
+        };
+        let rectangular = Hitbox { content_mask: ContentMask::from_bounds(rounded.bounds), ..hitbox(30., 40.) };
+        assert_eq!(hitbox(30., 40.).describe(), rectangular.describe(), "clear of the corner squares");
+        let at_the_corner = Hitbox { content_mask: ContentMask::from_bounds(rounded.bounds), ..hitbox(0., 0.) };
+        assert_ne!(hitbox(0., 0.).describe(), at_the_corner.describe(), "a hitbox that reaches a corner keeps the radii");
     }
 
     fn mask(x: f32, y: f32, width: f32, height: f32, radius: (f32, f32)) -> ContentMask<Pixels> {

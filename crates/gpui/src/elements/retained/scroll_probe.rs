@@ -91,6 +91,17 @@ impl RetainedState {
         }
     }
 
+    /// Whether the root lies wholly outside `mask`: its box where the frame has it, which is where it was recorded and how far a
+    /// scroll moved it since, with what the owner says it draws outside it, has no area in common with the mask.
+    pub(crate) fn lies_outside(&self, mask: &ContentMask<Pixels>, outset: Option<Edges<Pixels>>) -> bool {
+        let Some(recorded) = self.recorded.as_ref() else {
+            return false;
+        };
+        let place = Bounds::new(recorded.key.bounds.origin + recorded.delta, recorded.key.bounds.size);
+        let reach = outset.map_or(place, |outset| place.extend(outset));
+        !reach.intersects(&mask.bounds)
+    }
+
     /// Notes that a scroll patch put the root `delta` from its recording, and moves what it holds
     /// outside the frame there (the handles of [`Relocation`]), as a replay at that place does.
     pub(crate) fn scrolled_to(&mut self, delta: Point<Pixels>) {
