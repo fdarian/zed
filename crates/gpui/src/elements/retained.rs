@@ -769,9 +769,13 @@ impl Element for Retained {
             // Where a scroll puts the root is judged against the rounded corners of what holds it
             // from here, and a root of a `div` against the clip: see `ScrollRun::reach`.
             // A subtree built in a pass that retention is not allowed in (the second of a frame that is
-            // built again) has no state and no reach: a scroll that finds the run without state holds the
-            // frame (`ScrollMiss::Unrecorded`) before it reads one.
-            let reach = (window.content_mask().is_rounded() || window.scroll_patch_in_div())
+            // built again) has no reach: a scroll that finds the run without one holds the frame
+            // (`ScrollMiss::Unrecorded`) before it reads one. Its element state is not dropped with the
+            // pass (`discard_pass`), so `peek_root` may still return the state of an abandoned pass or of the
+            // frame before, whose root is not a layout node of this pass, or is gone: the reach is only read
+            // where this pass wrote the state.
+            let reach = ((window.content_mask().is_rounded() || window.scroll_patch_in_div())
+                && window.retention_allowed())
                 .then(|| self.peek_root(global_id, window))
                 .flatten()
                 .map(|root| window.painted_reach(root, bounds, self.reach_outset.or(self.cull_outset)));
