@@ -4649,7 +4649,7 @@ impl Interactivity {
         }
         let allow_concurrent_scroll = style.allow_concurrent_scroll;
         let restrict_scroll_to_axis = style.restrict_scroll_to_axis;
-        let line_height = window.line_height();
+        let line_height = Rc::new(window.line_height_source());
         let hitbox = hitbox.clone();
         let current_view = window.current_view();
 
@@ -4681,7 +4681,7 @@ impl Interactivity {
                     under_pointer: scroll_routing::is_candidate(window, &hitbox),
                     pass_through: scroll_routing::passes_through(&hitbox),
                     event: event.clone(),
-                    line_height,
+                    line_height: wheel_line_height(&event.delta, &line_height, window),
                     overflow,
                     overscroll,
                     offset: old_scroll_offset,
@@ -4708,7 +4708,9 @@ impl Interactivity {
             {
                 let mut scroll_offset = scroll_offset.borrow_mut();
                 let old_scroll_offset = *scroll_offset;
-                let mut delta = event.delta.pixel_delta(line_height);
+                let mut delta = event
+                    .delta
+                    .pixel_delta(wheel_line_height(&event.delta, &line_height, window));
 
                 if restrict_scroll_to_axis
                     && event.delta.precise()
@@ -5607,6 +5609,19 @@ impl ScrollAnchor {
             let self_bounds = *this.last_origin.borrow();
             this.handle.set_offset(viewport_bounds.origin - self_bounds);
         });
+    }
+}
+
+/// What a line of this wheel event is worth in pixels. Only a line delta needs it, and resolving
+/// it loads the font of the container's text style, so a pixel delta (a trackpad) never pays that.
+fn wheel_line_height(
+    delta: &crate::ScrollDelta,
+    source: &crate::window::LineHeightSource,
+    window: &Window,
+) -> Pixels {
+    match delta {
+        crate::ScrollDelta::Lines(_) => source.line_height(window),
+        crate::ScrollDelta::Pixels(_) => Pixels::ZERO,
     }
 }
 
@@ -8285,6 +8300,114 @@ mod tests {
             wheel_at(&window, cx, 50., 50.);
             assert_eq!(scrollers.inner.offset().y, px(-10.));
             assert_eq!(scrollers.outer.offset().y, px(0.));
+        }
+
+        /// A wheel of `lines` lines (negative scrolls down) at the point.
+        fn wheel_lines(
+            window: &AnyWindowHandle,
+            cx: &mut TestAppContext,
+            x: f32,
+            y: f32,
+            lines: f32,
+        ) {
+            cx.update_window(*window, |_, window, cx| {
+                window.dispatch_event(
+                    ScrollWheelEvent {
+                        position: point(px(x), px(y)),
+                        delta: ScrollDelta::Lines(point(0., lines)),
+                        modifiers: Default::default(),
+                        touch_phase: TouchPhase::Moved,
+                    }
+                    .to_platform_input(),
+                    cx,
+                );
+                window.draw(cx).clear(cx);
+            })
+            .unwrap();
+        }
+
+        #[gpui::test]
+        fn a_line_wheel_scrolls_by_the_line_height_of_the_containers_text_style(
+            cx: &mut TestAppContext,
+        ) {
+            // The routed path (concurrent scroll) and the one that predates routing (one axis
+            // per gesture) each resolve the line height.
+            for restrict_scroll_to_axis in [false, true] {
+                let handle = ScrollHandle::new();
+                let window = open_scene(cx, true, {
+                    let handle = handle.clone();
+                    move || {
+                        // 10px text at a line height of 1.5: 15px a line, whatever the font.
+                        let mut scroller = node("scroller", 0., 0., 100., 100.)
+                            .overflow_y_scroll()
+                            .text_size(px(10.))
+                            .line_height(crate::relative(1.5))
+                            .track_scroll(&handle)
+                            .child(div().id("content").h(px(1000.)));
+                        scroller.style().allow_concurrent_scroll = Some(true);
+                        scroller.style().restrict_scroll_to_axis = Some(restrict_scroll_to_axis);
+                        root().child(scroller).into_any_element()
+                    }
+                });
+                move_to(&window, cx, 50., 50.);
+                wheel_lines(&window, cx, 50., 50., -2.);
+                assert_eq!(handle.offset().y, px(-30.), "restrict: {restrict_scroll_to_axis}");
+            }
+        }
+
+        /// Resolving a `normal` line height loads the font of the container's text style, which
+        /// is paid by a window's first frame if the scroller does it at paint. It happens in the
+        /// wheel handler instead, and only for a line delta.
+        #[test]
+        fn a_scroller_loads_the_font_of_its_text_style_for_the_first_line_wheel_not_at_paint() {
+            use crate::{FontLookupRecordingTextSystem, TestApp};
+            use std::sync::Arc;
+
+            const FAMILY: &str = "Scroller Probe Family";
+            let text_system = Arc::new(FontLookupRecordingTextSystem::new());
+            let mut app = TestApp::with_text_system(text_system.clone());
+            let handle = ScrollHandle::new();
+            let build: Rc<dyn Fn() -> AnyElement> = Rc::new({
+                let handle = handle.clone();
+                move || {
+                    let mut scroller = node("scroller", 0., 0., 100., 100.)
+                        .overflow_y_scroll()
+                        .font_family(FAMILY)
+                        .track_scroll(&handle)
+                        .child(div().id("content").h(px(1000.)));
+                    scroller.style().allow_concurrent_scroll = Some(true);
+                    root().child(scroller).into_any_element()
+                }
+            });
+            let mut window = app.open_window(move |_, _| SceneView { build });
+            window.update(|_, window, _| window.set_dom_hit_testing(true));
+            window.draw();
+            let loaded = || text_system.families().iter().filter(|family| *family == FAMILY).count();
+            assert_eq!(loaded(), 0, "painting a scroller resolves no font");
+
+            let wheel = |window: &mut crate::TestAppWindow<SceneView>, delta: ScrollDelta| {
+                window.update(|_, window, cx| {
+                    window.simulate_mouse_move(point(px(50.), px(50.)), cx);
+                    window.dispatch_event(
+                        ScrollWheelEvent {
+                            position: point(px(50.), px(50.)),
+                            delta,
+                            modifiers: Default::default(),
+                            touch_phase: TouchPhase::Moved,
+                        }
+                        .to_platform_input(),
+                        cx,
+                    );
+                });
+                window.draw();
+            };
+            wheel(&mut window, ScrollDelta::Pixels(point(px(0.), px(-10.))));
+            assert_eq!(handle.offset().y, px(-10.));
+            assert_eq!(loaded(), 0, "a pixel delta does not need the line height");
+
+            wheel(&mut window, ScrollDelta::Lines(point(0., -1.)));
+            assert_eq!(loaded(), 1, "the first line delta resolves the line height");
+            assert!(handle.offset().y < px(-10.));
         }
 
         #[gpui::test]

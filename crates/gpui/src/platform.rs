@@ -921,6 +921,13 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn set_caret_layer(&self, layer: Option<crate::CaretLayer>) {
         let _ = layer;
     }
+    /// Lets the platform give back the spare drawables its swap chain holds once the window has
+    /// presented no frame for a second, while the window keeps showing its last frame (see
+    /// [`Window::set_release_idle_drawables`](crate::Window::set_release_idle_drawables)). Off by
+    /// default; a platform whose swap chain holds nothing it could give back ignores it.
+    fn set_release_idle_drawables(&self, enabled: bool) {
+        let _ = enabled;
+    }
     /// Draws a frame that has native surfaces (see [`NativeSurface`](crate::NativeSurface)): the GPUI layers each
     /// draw the primitives of `scene` in their order range, the native layers are placed between
     /// them, bottom to top. Every frame lists every layer: a layer missing from a frame no longer
@@ -2132,6 +2139,15 @@ pub struct WindowOptions {
 
     /// Tab group name, allows opening the window as a native tab on macOS 10.12+. Windows with the same tabbing identifier will be grouped together.
     pub tabbing_identifier: Option<String>,
+
+    /// Opts the window out of reading the native tab bar state: the window is not asked whether its
+    /// tab bar is visible when it is created (on macOS the first ask makes AppKit build the
+    /// window's tab group, about 11 ms for the first window of a process and 2 ms for each later
+    /// one), [`Window::tab_bar_visible`](crate::Window::tab_bar_visible) answers `false` without
+    /// asking, and the window leaves [`SystemWindowTabController::is_visible`](crate::SystemWindowTabController::is_visible)
+    /// unset (it answers `false`, as it does before any window has set it) and never sets it.
+    /// For an app that shows no native window tabs. Default `false`: the window reads it.
+    pub skips_tab_bar_state: bool,
 }
 
 /// The variables that can be configured when creating a new window
@@ -2258,6 +2274,7 @@ impl Default for WindowOptions {
             window_min_size: None,
             window_decorations: None,
             tabbing_identifier: None,
+            skips_tab_bar_state: false,
         }
     }
 }

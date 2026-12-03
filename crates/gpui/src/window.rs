@@ -938,6 +938,22 @@ impl MouseListener {
     }
 }
 
+/// What [`Window::line_height`] reads of a paint, kept for a handler that resolves it later.
+pub(crate) struct LineHeightSource {
+    text_style: TextStyle,
+    rem_size: Pixels,
+    scale_factor: f32,
+}
+
+impl LineHeightSource {
+    pub(crate) fn line_height(&self, window: &Window) -> Pixels {
+        window
+            .text_system()
+            .line_height(&self.text_style, self.rem_size, self.scale_factor)
+            .round()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct CursorStyleRequest {
     pub(crate) hitbox_id: Option<HitboxId>,
@@ -2259,6 +2275,8 @@ pub struct Window {
     /// [`Window::window_control_area_at`]). The arrow then lasts until the last button is up.
     press_began_in_drag_area: bool,
     dom_hit_testing: bool,
+    /// See [`WindowOptions::skips_tab_bar_state`].
+    skips_tab_bar_state: bool,
     /// Hitboxes whose element is currently being prepainted, innermost last.
     hitbox_parent_stack: Vec<HitboxId>,
     /// The platform reported the pointer leaving the window and it has not moved
@@ -2530,6 +2548,7 @@ impl Window {
             icon,
             #[cfg_attr(not(target_os = "macos"), allow(unused_variables))]
             tabbing_identifier,
+            skips_tab_bar_state,
         } = options;
 
         let initial_window_title = titlebar
@@ -2558,8 +2577,10 @@ impl Window {
             },
         )?;
 
-        let tab_bar_visible = platform_window.tab_bar_visible();
-        SystemWindowTabController::init_visible(cx, tab_bar_visible);
+        if !skips_tab_bar_state {
+            let tab_bar_visible = platform_window.tab_bar_visible();
+            SystemWindowTabController::init_visible(cx, tab_bar_visible);
+        }
         if let Some(tabs) = platform_window.tabbed_windows() {
             SystemWindowTabController::add_tab(cx, handle.window_id(), tabs);
         }
@@ -2965,6 +2986,9 @@ impl Window {
             Box::new(move || {
                 handle
                     .update(&mut cx, |_, window, cx| {
+                        if window.skips_tab_bar_state {
+                            return;
+                        }
                         let tab_bar_visible = window.platform_window.tab_bar_visible();
                         SystemWindowTabController::set_visible(cx, tab_bar_visible);
                     })
@@ -3039,6 +3063,7 @@ impl Window {
             pressed_mouse_buttons: SmallVec::new(),
             press_began_in_drag_area: false,
             dom_hit_testing: false,
+            skips_tab_bar_state,
             hitbox_parent_stack: Vec::new(),
             pointer_outside: false,
             modifiers,
@@ -4776,9 +4801,19 @@ impl Window {
 
     /// The line height associated with the current text style.
     pub fn line_height(&self) -> Pixels {
-        self.text_system()
-            .line_height(&self.text_style(), self.rem_size(), self.scale_factor())
-            .round()
+        self.line_height_source().line_height(self)
+    }
+
+    /// Captures what [`Self::line_height`] reads of the paint in progress (the text-style stack
+    /// and the rem size are not valid in an event handler), so the line height can be resolved
+    /// later, or never. Resolving a `normal` line height loads the style's font, which a handler
+    /// that rarely needs the value should not make every frame pay for.
+    pub(crate) fn line_height_source(&self) -> LineHeightSource {
+        LineHeightSource {
+            text_style: self.text_style(),
+            rem_size: self.rem_size(),
+            scale_factor: self.scale_factor(),
+        }
     }
 
     /// Rounds a logical value to the nearest device pixel.
@@ -4983,6 +5018,17 @@ impl Window {
             self.dom_hit_testing = enabled;
             self.refresh();
         }
+    }
+
+    /// Gives back the spare drawables of the window's swap chain once it has presented no frame
+    /// for a second, off by default. The window keeps showing its last frame; the next frame asks
+    /// for a drawable again, which costs a little CPU on the first frame after the idle spell.
+    /// Only the macOS Metal backend has anything to give back (a layer keeps three drawables of
+    /// the window's size after a burst of frames, one of which is the picture on screen); other
+    /// platforms ignore it. The check is one deferred task per burst of frames, never a timer
+    /// that runs while the window is idle.
+    pub fn set_release_idle_drawables(&mut self, enabled: bool) {
+        self.platform_window.set_release_idle_drawables(enabled);
     }
 
     /// Whether [`Window::set_dom_hit_testing`] is on.
@@ -11551,8 +11597,12 @@ impl Window {
     }
 
     /// Returns the tab bar visibility.
-    /// This is macOS specific.
+    /// This is macOS specific. `false` for a window that opted out with
+    /// [`WindowOptions::skips_tab_bar_state`].
     pub fn tab_bar_visible(&self) -> bool {
+        if self.skips_tab_bar_state {
+            return false;
+        }
         self.platform_window.tab_bar_visible()
     }
 
@@ -12478,6 +12528,59 @@ pub fn outline(
 #[cfg(test)]
 mod tests {
     use super::point_in_rounded_rect;
+
+    #[crate::test]
+    fn a_window_that_skips_the_tab_bar_state_is_never_asked_and_sets_nothing(
+        cx: &mut crate::TestAppContext,
+    ) {
+        let skipping = cx
+            .update(|cx| {
+                cx.open_window(
+                    crate::WindowOptions {
+                        skips_tab_bar_state: true,
+                        ..Default::default()
+                    },
+                    |_, cx| cx.new(|_| crate::Empty),
+                )
+            })
+            .unwrap();
+        let reads = |cx: &mut crate::TestAppContext| {
+            skipping
+                .update(cx, |_, window, _| {
+                    (
+                        window.platform_window.as_test().unwrap().tab_bar_visible_reads(),
+                        window.tab_bar_visible(),
+                    )
+                })
+                .unwrap()
+        };
+        assert_eq!(reads(cx), (0, false), "not asked at creation, and not by tab_bar_visible");
+        cx.update(|cx| {
+            assert!(!cx.global::<crate::SystemWindowTabController>().is_visible());
+        });
+
+        // The value is still unset, so the next window that does not skip sets it.
+        let reading = cx.add_empty_window();
+        assert_eq!(
+            reading.update(|window, _| window.platform_window.as_test().unwrap().tab_bar_visible_reads()),
+            1
+        );
+    }
+
+    #[crate::test]
+    fn release_idle_drawables_is_off_until_a_window_asks_and_reaches_the_platform(
+        cx: &mut crate::TestAppContext,
+    ) {
+        let cx = cx.add_empty_window();
+        let platform_state = |cx: &mut crate::VisualTestContext| {
+            cx.update(|window, _| window.platform_window.as_test().unwrap().release_idle_drawables())
+        };
+        assert!(!platform_state(cx), "off by default");
+        cx.update(|window, _| window.set_release_idle_drawables(true));
+        assert!(platform_state(cx));
+        cx.update(|window, _| window.set_release_idle_drawables(false));
+        assert!(!platform_state(cx));
+    }
 
     #[test]
     fn sorting_by_a_distinct_key_in_place_agrees_with_the_standard_sort() {

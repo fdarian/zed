@@ -37,6 +37,11 @@ path = "tests/window_resize.rs"
 harness = false
 
 [[test]]
+name = "idle_drawables"
+path = "tests/idle_drawables.rs"
+harness = false
+
+[[test]]
 name = "pump_window_updates"
 path = "tests/pump_window_updates.rs"
 harness = false

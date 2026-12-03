@@ -57,6 +57,8 @@ pub(crate) struct TestWindowState {
     damage_draws: Vec<crate::window::DamageDraw>,
     caret_layer: Option<crate::CaretLayer>,
     caret_layer_calls: usize,
+    tab_bar_visible_reads: usize,
+    release_idle_drawables: bool,
     carets_unsupported: bool,
     last_composition_frame: Option<CompositionFrame>,
     composed_frames: usize,
@@ -280,6 +282,8 @@ impl TestWindow {
             damage_draws: Vec::new(),
             caret_layer: None,
             caret_layer_calls: 0,
+            tab_bar_visible_reads: 0,
+            release_idle_drawables: false,
             carets_unsupported: false,
             last_composition_frame: None,
             composed_frames: 0,
@@ -300,6 +304,17 @@ impl TestWindow {
     /// How many times the platform was told about the caret layer.
     pub fn caret_layer_calls(&self) -> usize {
         self.0.lock().caret_layer_calls
+    }
+
+    /// How many times the window was asked whether its tab bar is visible.
+    pub fn tab_bar_visible_reads(&self) -> usize {
+        self.0.lock().tab_bar_visible_reads
+    }
+
+    /// What [`Window::set_release_idle_drawables`](crate::Window::set_release_idle_drawables) last
+    /// told the platform.
+    pub fn release_idle_drawables(&self) -> bool {
+        self.0.lock().release_idle_drawables
     }
 
     /// Makes the window a platform that neither shows a caret layer nor leaves quads out.
@@ -679,6 +694,15 @@ impl PlatformWindow for TestWindow {
 
     fn supports_caret_layer(&self) -> bool {
         !self.0.lock().carets_unsupported
+    }
+
+    fn tab_bar_visible(&self) -> bool {
+        self.0.lock().tab_bar_visible_reads += 1;
+        false
+    }
+
+    fn set_release_idle_drawables(&self, enabled: bool) {
+        self.0.lock().release_idle_drawables = enabled;
     }
 
     fn set_caret_layer(&self, layer: Option<crate::CaretLayer>) {

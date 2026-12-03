@@ -309,3 +309,92 @@ impl PlatformTextSystem for FixedMetricsTextSystem {
         self.noop.recommended_rendering_mode(font_id, font_size)
     }
 }
+
+/// A [`NoopTextSystem`] that remembers the families it was asked to resolve a font for, so a
+/// test can tell whether a code path loaded the font of a style: the text system above caches
+/// a resolved font, so each family shows up once.
+pub(crate) struct FontLookupRecordingTextSystem {
+    noop: NoopTextSystem,
+    families: Mutex<Vec<String>>,
+}
+
+impl FontLookupRecordingTextSystem {
+    pub(crate) fn new() -> Self {
+        Self {
+            noop: NoopTextSystem::new(),
+            families: Mutex::default(),
+        }
+    }
+
+    pub(crate) fn families(&self) -> Vec<String> {
+        self.families.lock().clone()
+    }
+}
+
+impl PlatformTextSystem for FontLookupRecordingTextSystem {
+    fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> anyhow::Result<()> {
+        self.noop.add_fonts(fonts)
+    }
+
+    fn all_font_names(&self) -> Vec<String> {
+        self.noop.all_font_names()
+    }
+
+    fn font_id(&self, descriptor: &Font) -> anyhow::Result<FontId> {
+        self.families.lock().push(descriptor.family.to_string());
+        self.noop.font_id(descriptor)
+    }
+
+    fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+        self.noop.font_metrics(font_id)
+    }
+
+    fn typographic_bounds(
+        &self,
+        font_id: FontId,
+        glyph_id: GlyphId,
+    ) -> anyhow::Result<Bounds<f32>> {
+        self.noop.typographic_bounds(font_id, glyph_id)
+    }
+
+    fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> anyhow::Result<Size<f32>> {
+        self.noop.advance(font_id, glyph_id)
+    }
+
+    fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+        self.noop.glyph_for_char(font_id, ch)
+    }
+
+    fn glyph_raster_bounds(
+        &self,
+        params: &RenderGlyphParams,
+    ) -> anyhow::Result<Bounds<DevicePixels>> {
+        self.noop.glyph_raster_bounds(params)
+    }
+
+    fn rasterize_glyph(
+        &self,
+        params: &RenderGlyphParams,
+        raster_bounds: Bounds<DevicePixels>,
+    ) -> anyhow::Result<(Size<DevicePixels>, Vec<u8>)> {
+        self.noop.rasterize_glyph(params, raster_bounds)
+    }
+
+    fn layout_line(
+        &self,
+        text: &str,
+        font_size: Pixels,
+        runs: &[FontRun],
+        scale_factor: f32,
+    ) -> LineLayout {
+        self.noop.layout_line(text, font_size, runs, scale_factor)
+    }
+
+    fn recommended_rendering_mode(
+        &self,
+        font_id: FontId,
+        font_size: Pixels,
+    ) -> crate::TextRenderingMode {
+        self.noop.recommended_rendering_mode(font_id, font_size)
+    }
+}

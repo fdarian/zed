@@ -869,6 +869,7 @@ fn draw_composed_locked(window_state: &Arc<Mutex<MacWindowState>>, scene: &Compo
         if let ComposedLayer::Gpui(layer) = layer {
             if layer.is_base {
                 state.renderer.draw_orders(scene.scene(), layer.orders);
+                super::idle_drawables::presented(state);
             } else {
                 let overlay = state
                     .composition
