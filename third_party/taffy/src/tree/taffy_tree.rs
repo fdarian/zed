@@ -7,7 +7,7 @@ use slotmap::{DefaultKey, SlotMap};
 
 #[cfg(feature = "block_layout")]
 use crate::block::{BlockContext, BlockFormattingContext};
-use crate::geometry::Size;
+use crate::geometry::{Line, Point, Size};
 use crate::style::{
     AlignSelf, AvailableSpace, CompactLength, Dimension, Display, LengthPercentageAuto, Overflow, Position, Style,
     TableRole,
@@ -15,7 +15,7 @@ use crate::style::{
 use crate::sys::DefaultCheapStr;
 use crate::tree::{
     Cache, ClearState, Layout, LayoutInput, LayoutOutput, LayoutPartialTree, NodeId, PrintTree, RoundTree, RunMode,
-    SizingMode, TraversePartialTree, TraverseTree,
+    RequestedAxis, SizingMode, TraversePartialTree, TraverseTree,
 };
 use crate::util::cut_to_layout_unit;
 use crate::util::debug::{debug_log, debug_log_node};
@@ -1164,6 +1164,21 @@ where
     #[inline(always)]
     fn get_table_item_style(&self, node_id: NodeId) -> Self::TableItemStyle<'_> {
         &self.taffy.nodes[node_id.into()].style
+    }
+
+    fn set_plain_layout_done(&mut self, node_id: NodeId, size: Size<f32>) {
+        let input = LayoutInput {
+            run_mode: RunMode::PerformLayout,
+            sizing_mode: SizingMode::InherentSize,
+            axis: RequestedAxis::Both,
+            known_dimensions: size.map(Some),
+            parent_size: Size::NONE,
+            available_space: size.map(AvailableSpace::Definite),
+            vertical_margins_are_collapsible: Line::FALSE,
+            height_from_containment: false,
+        };
+        let output = LayoutOutput::from_sizes_and_baselines(size, size, Point::NONE);
+        self.taffy.nodes[node_id.into()].cache.store(&input, output);
     }
 
     #[inline(always)]
