@@ -2860,8 +2860,13 @@ impl Window {
         self.retained.positioned_captures.set(self.retained.positioned_captures.get().wrapping_add(1));
     }
 
-    pub(crate) fn note_sticky(&self) {
+    /// A sticky box was placed. A scroll patch keeps where, for the root that holds it to be put elsewhere only where the box moves with
+    /// the content ([`Window::scroll_patch_end_root_prepaint`]).
+    pub(crate) fn note_sticky(&self, placement: crate::sticky::Placement) {
         self.retained.sticky.set(self.retained.sticky.get().wrapping_add(1));
+        if self.scroll_patch_records() {
+            self.next_frame.scroll.note_sticky_placement(placement);
+        }
     }
 
     /// Whether a subtree is being recorded, and what it holds outside the frame is worth noting.

@@ -2422,9 +2422,10 @@ impl Element for Div {
             return Point::default();
         }
         // Where a sticky box is depends on the viewport and not on the subtree it is in.
-        window.note_sticky();
         let viewport = Bounds::new(Point::default(), window.viewport_size());
-        sticky::offset(layout_bounds, insets, viewport)
+        let (offset, placement) = sticky::place(layout_bounds, insets, viewport);
+        window.note_sticky(placement);
+        offset
     }
 
     fn prepaint(

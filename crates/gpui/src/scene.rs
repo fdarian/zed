@@ -2234,21 +2234,6 @@ impl RecordedReach {
     }
 }
 
-impl RecordedReach {
-    /// [`Self::is_clipped_away_by`] for the operations put `before` away, `after` and anywhere between: the box they cover moves along the
-    /// straight line from one to the other.
-    pub(crate) fn is_clipped_away_along(&self, before: Point<ScaledPixels>, after: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
-        match self {
-            RecordedReach::Unsaid => false,
-            RecordedReach::Nothing => true,
-            RecordedReach::Area(area) => {
-                let (first, last) = (Bounds::new(area.origin + before, area.size), Bounds::new(area.origin + after, area.size));
-                first.union(&last).intersect(&clip.snapped.dilate(ScaledPixels(1.))).is_empty()
-            }
-        }
-    }
-}
-
 impl PaintOperation {
     /// Whether the operation draws nothing, opens no layer that a primitive is ordered by, and widens no group (any
     /// `WidenGroups` does, an empty box too: it still unions its origin into the groups' content masks): what the

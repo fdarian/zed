@@ -745,15 +745,15 @@ impl Window {
         }
 
         // A root with a sticky box in it is where the box is stuck, which is not a distance from its recording: it is put as the content moves
-        // where the box is clear of the clip before the scroll, after it and between (the box is where the content has it there, since
-        // it is held where the content is when it is not at the clip), and built where it is where it may be at the clip.
+        // where every box moves with the content (none is stuck at the scrollport or pushed out by its parent before the scroll and after it),
+        // and built where it is when one does not.
         let mut sticky_roots: Vec<(&GlobalElementId, bool)> = Vec::new();
         let mut stuck: Vec<GlobalElementId> = Vec::new();
         for (_, run) in self.div_runs(div.id).filter(|(_, run)| !leaving.contains(&run.id) && !rebuilding.contains(&run.id)) {
             if !self.peek_element_state(&run.id, |state: &RetainedState| state.is_sticky()).unwrap_or(false) {
                 continue;
             }
-            let clear = self.sticky_run_stays_clear(run, shift);
+            let clear = self.sticky_run_moves_with_the_content(run, shift);
             if !clear && self.run_is_buildable(div, &run.id, true, cx) {
                 stuck.push(run.id.clone());
             } else {
@@ -906,16 +906,15 @@ impl Window {
             && self.div_runs(div.id).any(|(_, held)| held.id == *run && (lifted || !held.lifted))
     }
 
-    /// Whether the root `run`, which has a sticky box in it, paints clear of the clip where it does and where the content moved by `shift`
-    /// would put it, and in between: the places the box can be at when it is not stuck at the clip. Not when the recording does not say
-    /// where it paints.
-    fn sticky_run_stays_clear(&self, run: &ScrollRun, shift: Point<Pixels>) -> bool {
-        let Some(source) = self.peek_element_state(&run.id, |state: &RetainedState| state.scroll_source()).flatten() else {
-            return false;
-        };
-        let clip = self.replay_clip(&run.paint_mask);
-        let (before, after) = (run.delta.scale(self.scale_factor), (run.delta + shift).scale(self.scale_factor));
-        run.is_clipped_away_between(&source, before, after, &clip)
+    /// Whether every sticky box in the root `run` moves with the content from where the frame shown has it to where the content moved by
+    /// `shift` puts it: it is as far from its natural place at both, which is none for a box that is not at the scrollport's edge (a
+    /// box below the clip, one clear of the clip above it that the end of its parent pushes out). Only such a box is where the recording
+    /// moved by the scroll puts it; one that is stuck to the scrollport or being pushed out is where the scroll puts it, which is a
+    /// build. Whether the clip cuts it away is no matter: a box stuck at a line outside the clip is as far from where the content has
+    /// it as a box stuck inside, and its bounds, hitboxes and the translation the owner is told are not what a move says. A root that
+    /// noted no sticky box (it was replayed, or the frame was not noted) is not known to.
+    fn sticky_run_moves_with_the_content(&self, run: &ScrollRun, shift: Point<Pixels>) -> bool {
+        !run.stickies.is_empty() && run.stickies.iter().all(|placement| placement.moves_with_the_content(run.delta, run.delta + shift))
     }
 
     /// Whether a root of a `div` that the region of its recording does not cover at `total` may be put there all the

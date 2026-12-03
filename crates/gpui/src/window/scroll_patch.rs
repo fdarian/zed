@@ -486,6 +486,9 @@ pub(super) struct ScrollRun {
     /// The content mask around the root in paint, which cuts its operations: the list's clip is in
     /// it and not in `ambient`.
     paint_mask: ContentMask<Pixels>,
+    /// Where the sticky boxes the root placed were held, as they were when it was prepainted (from its recording, which `delta` says how
+    /// far the root was put since). A root that was replayed placed none.
+    stickies: Vec<crate::sticky::Placement>,
     /// The root was put from its recording, and not built.
     replayed: bool,
     /// Tells the owner of the root that it moved.
@@ -500,20 +503,6 @@ pub(super) struct ScrollRun {
 }
 
 impl ScrollRun {
-    /// Whether the root is clipped away at `before` from its recording, at `after`, and at every place between.
-    fn is_clipped_away_between(&self, source: &ScrollSource, before: Point<ScaledPixels>, after: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
-        let mut cached = self.recorded_reach.borrow_mut();
-        let reach = match &*cached {
-            Some((operations, reach)) if Rc::ptr_eq(operations, &source.operations) => *reach,
-            _ => {
-                let reach = RecordedReach::of(&source.operations);
-                *cached = Some((source.operations.clone(), reach));
-                reach
-            }
-        };
-        reach.is_clipped_away_along(before, after, clip)
-    }
-
     /// Whether the root is clipped away at `delta` from its recording, and so were it where it is put: every operation
     /// of it that the frame holds is then too, and a move to `delta` writes the same.
     fn is_clipped_away_at(&self, source: &ScrollSource, delta: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
@@ -686,6 +675,9 @@ impl RowSurroundings {
 pub(crate) struct RootMark {
     hitboxes: usize,
     stickies: u32,
+    /// How many sticky boxes the frame had placed, and how many scroll containers held the root.
+    placements: usize,
+    depth: u32,
 }
 
 impl RunEdit {
@@ -713,6 +705,8 @@ pub(crate) struct ScrollFrame {
     /// ([`Window::scroll_patch_note_culled_painted`]), and the scroller that is painting its children.
     run_places: [Option<(DispatchNodeId, Rc<RowSurroundings>)>; 2],
     painting: Option<ScrollerId>,
+    /// Where each sticky box prepainted in the frame was held, in the order they were placed in.
+    sticky_placements: RefCell<Vec<crate::sticky::Placement>>,
     /// Where in `runs` the paint of the roots is.
     painted: usize,
     viewport: Size<Pixels>,
@@ -732,6 +726,16 @@ impl ScrollFrame {
         self.cull.reset();
         self.run_places = Default::default();
         self.painting = None;
+        self.sticky_placements.get_mut().clear();
+    }
+
+    pub(crate) fn note_sticky_placement(&self, placement: crate::sticky::Placement) {
+        self.sticky_placements.borrow_mut().push(placement);
+    }
+
+    /// The sticky boxes placed after the first `from`, which the root prepainted at `depth` scroll containers held.
+    fn sticky_placements_since(&self, from: usize, depth: u32) -> Vec<crate::sticky::Placement> {
+        self.sticky_placements.borrow()[from..].iter().map(|placement| placement.inside_root_at(depth)).collect()
     }
 
     /// Moves the places in the vectors of the frame that the runs hold, after a patch put other items in
@@ -1472,7 +1476,12 @@ impl Window {
         (self.scroll_patch_records()
             && frame.open.last().is_some_and(|open| open.div || frame.row.is_some())
             && !self.is_recording_any_relocation())
-        .then(|| RootMark { hitboxes: self.next_frame.hitboxes.len(), stickies: self.retained.sticky.get() })
+        .then(|| RootMark {
+            hitboxes: self.next_frame.hitboxes.len(),
+            stickies: self.retained.sticky.get(),
+            placements: frame.sticky_placements.borrow().len(),
+            depth: crate::sticky::current().depth(),
+        })
     }
 
     pub(crate) fn scroll_patch_end_root_prepaint(
@@ -1508,6 +1517,7 @@ impl Window {
             false => Vec::new(),
         };
         let frame = &mut self.next_frame.scroll;
+        let stickies = frame.sticky_placements_since(mark.placements, mark.depth);
         let Some(open) = frame.open.last() else {
             return;
         };
@@ -1531,6 +1541,7 @@ impl Window {
             around,
             delta,
             paint_mask: ambient,
+            stickies,
             ambient,
             exact_clips,
             reach,

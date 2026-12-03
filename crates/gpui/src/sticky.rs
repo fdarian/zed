@@ -14,7 +14,7 @@
 use std::cell::Cell;
 
 use crate::{
-    Bounds, EdgesRefinement, Length, Overflow, Pixels, Point, Size, Style, Window, point,
+    Bounds, EdgesRefinement, Length, Overflow, Pixels, Point, Size, Style, Window, point, px,
 };
 
 /// How far from each edge of the sticky view rectangle a sticky element stays. `None` leaves that edge free.
@@ -59,6 +59,8 @@ thread_local! {
     /// The sticky view rectangle of the nearest scroll container.
     static SCROLLPORT: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
     static CONTAINING_BLOCK: Cell<Option<Bounds<Pixels>>> = const { Cell::new(None) };
+    /// How many scroll containers around the element being prepainted publish a sticky view rectangle.
+    static SCROLL_DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 /// The two rectangles a `Div`'s children's sticky elements are held to, in window coordinates:
@@ -113,6 +115,7 @@ pub(crate) fn frames(
 pub(crate) struct Frames {
     view: Option<Bounds<Pixels>>,
     containing_block: Option<Bounds<Pixels>>,
+    depth: u32,
 }
 
 impl Frames {
@@ -121,12 +124,18 @@ impl Frames {
         Self {
             view: self.view,
             containing_block: self.containing_block.map(|block| Bounds::new(block.origin + by, block.size)),
+            depth: self.depth,
         }
+    }
+
+    /// How many scroll containers hold the box these are the frames of.
+    pub(crate) fn depth(self) -> u32 {
+        self.depth
     }
 }
 
 pub(crate) fn current() -> Frames {
-    Frames { view: SCROLLPORT.get(), containing_block: CONTAINING_BLOCK.get() }
+    Frames { view: SCROLLPORT.get(), containing_block: CONTAINING_BLOCK.get(), depth: SCROLL_DEPTH.get() }
 }
 
 /// Makes `frames` the ones sticky elements are held to, and returns the ones that were.
@@ -134,6 +143,7 @@ pub(crate) fn replace(frames: Frames) -> Frames {
     let outer = current();
     SCROLLPORT.set(frames.view);
     CONTAINING_BLOCK.set(frames.containing_block);
+    SCROLL_DEPTH.set(frames.depth);
     outer
 }
 
@@ -144,14 +154,16 @@ pub(crate) fn within<R>(
     containing_block: Bounds<Pixels>,
     f: impl FnOnce() -> R,
 ) -> R {
-    let outer = (SCROLLPORT.get(), CONTAINING_BLOCK.get());
+    let outer = (SCROLLPORT.get(), CONTAINING_BLOCK.get(), SCROLL_DEPTH.get());
     if view.is_some() {
         SCROLLPORT.set(view);
+        SCROLL_DEPTH.set(outer.2 + 1);
     }
     CONTAINING_BLOCK.set(Some(containing_block));
     let result = f();
     SCROLLPORT.set(outer.0);
     CONTAINING_BLOCK.set(outer.1);
+    SCROLL_DEPTH.set(outer.2);
     result
 }
 
@@ -161,15 +173,59 @@ pub(crate) fn port_size(viewport: Size<Pixels>) -> Size<Pixels> {
     SCROLLPORT.get().map_or(viewport, |port| port.size)
 }
 
-/// How far a sticky element at `natural` (where layout and scrolling put it) is moved. The
+/// How far a sticky element at `natural` (where layout and scrolling put it) is moved, and what that was worked out from. The
 /// window's `viewport` is the view rectangle when no container scrolls around it.
-pub(crate) fn offset(
+pub(crate) fn place(natural: Bounds<Pixels>, insets: StickyInsets, viewport: Bounds<Pixels>) -> (Point<Pixels>, Placement) {
+    let placement = Placement {
+        natural,
+        insets,
+        port: SCROLLPORT.get().unwrap_or(viewport),
+        containing: CONTAINING_BLOCK.get(),
+        depth: SCROLL_DEPTH.get(),
+        port_moves: false,
+    };
+    (placement.offset_moved_by(Point::default()), placement)
+}
+
+/// Where a sticky element was when it was placed and what held it there, to tell where it would be placed if its content moved: the
+/// recording of a root that holds it is put by a scroll only where the box moves with the content and is not stuck to the scrollport.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Placement {
     natural: Bounds<Pixels>,
     insets: StickyInsets,
-    viewport: Bounds<Pixels>,
-) -> Point<Pixels> {
-    let port = SCROLLPORT.get().unwrap_or(viewport);
-    let containing = CONTAINING_BLOCK.get();
+    port: Bounds<Pixels>,
+    containing: Option<Bounds<Pixels>>,
+    depth: u32,
+    /// The scrollport is a box of the content that moves, and not the one around it: a scroller inside the root.
+    port_moves: bool,
+}
+
+impl Placement {
+    /// The placement of a box inside a root that was prepainted at `root_depth` scroll containers: one placed under another is held
+    /// to a scrollport that the content moves.
+    pub(crate) fn inside_root_at(mut self, root_depth: u32) -> Self {
+        self.port_moves = self.depth != root_depth;
+        self
+    }
+
+    /// How far the box is moved when the content, and what it holds, is `by` from where it was placed.
+    pub(crate) fn offset_moved_by(&self, by: Point<Pixels>) -> Point<Pixels> {
+        let moved = |bounds: Bounds<Pixels>| Bounds::new(bounds.origin + by, bounds.size);
+        let port = if self.port_moves { moved(self.port) } else { self.port };
+        offset_in(moved(self.natural), self.insets, port, self.containing.map(moved))
+    }
+
+    /// Whether the box is moved as far when the content is `after` from where the box was placed as when it is `before`: it then moves
+    /// with the content, as any element of it does. A box stuck to the scrollport, or being pushed out of its parent, is moved by the
+    /// scroll and does not. The offset along an axis is monotone in how far the content moved, so a box that is moved as far at both ends is as
+    /// far all the way between them.
+    pub(crate) fn moves_with_the_content(&self, before: Point<Pixels>, after: Point<Pixels>) -> bool {
+        let (before, after) = (self.offset_moved_by(before), self.offset_moved_by(after));
+        (after.x - before.x).abs() < px(0.01) && (after.y - before.y).abs() < px(0.01)
+    }
+}
+
+fn offset_in(natural: Bounds<Pixels>, insets: StickyInsets, port: Bounds<Pixels>, containing: Option<Bounds<Pixels>>) -> Point<Pixels> {
     point(
         along(
             (natural.left(), natural.right()),
@@ -184,6 +240,11 @@ pub(crate) fn offset(
             containing.map(|block| (block.top(), block.bottom())),
         ),
     )
+}
+
+#[cfg(test)]
+fn offset(natural: Bounds<Pixels>, insets: StickyInsets, viewport: Bounds<Pixels>) -> Point<Pixels> {
+    place(natural, insets, viewport).0
 }
 
 /// One axis of [`offset`]: the shift that brings `element` inside `port` less its insets, then

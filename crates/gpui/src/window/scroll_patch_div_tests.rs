@@ -130,6 +130,10 @@ struct Page {
     /// How many times the page rendered: the key of a sticky root, which is never put back from where it was, as the frame that builds it
     /// again decides where it is stuck.
     renders: Rc<Cell<u64>>,
+    /// The `top` of the sticky roots of the sections.
+    head_top: f32,
+    /// The scroller is in a box of 40 that clips it and is placed 50 above it, so that the top of its scrollport is outside the clip.
+    clipped_above: bool,
 }
 
 const UNIT: &str = "unit";
@@ -284,6 +288,10 @@ impl Render for Page {
         } else {
             scroller.children(rows)
         };
+        let content = match self.clipped_above {
+            true => div().id("clip").w(px(100.)).h(px(40.)).overflow_hidden().child(content.mt(px(-50.))).into_any_element(),
+            false => content.into_any_element(),
+        };
         // What the window paints before the scroller, so that the operations of its roots do not start where a recording's do.
         let before = (0..if self.row_context { 20 } else { 0 })
             .map(|ix| div().absolute().unlifted().left(px(300. + ix as f32)).top(px(0.)).w(px(1.)).h(px(1.)).bg(crate::blue()));
@@ -342,11 +350,11 @@ impl Page {
 
     /// The sticky root at the top of the section `section`.
     fn head(&self, section: usize) -> crate::AnyElement {
-        let hitboxes = self.hitboxes;
+        let (hitboxes, top) = (self.hitboxes, self.head_top);
         let mut head = retained(("head", section), self.renders.get(), move |_, _| {
             let mut head = div().id(("head", section)).w(px(80.)).h(px(HEAD)).bg(crate::hsla(0.6, 0.5, 0.3, 1.));
             head.style().position = Some(Position::Sticky);
-            head.style().inset.top = Some(px(0.).into());
+            head.style().inset.top = Some(px(top).into());
             let head = if hitboxes { head.always_hitbox() } else { head };
             head.into_any_element()
         });
@@ -607,6 +615,8 @@ impl Page {
             sections: None,
             renders: Rc::default(),
             above: 0.,
+            head_top: 0.,
+            clipped_above: false,
         }
     }
 }
@@ -1541,6 +1551,73 @@ fn a_wheel_through_sections_with_sticky_roots_is_a_translate_at_every_step_and_t
     }
     assert!(counters.runs_rebuilt >= wheels.len() as u64 / 2, "the stuck header is built where it is by the translate: {counters:?}");
     assert_the_same(&translated, &built, &counters, "sticky roots in sections");
+}
+
+/// Where each sticky root's hitbox is in the frame shown, clipped away or not: the box the owner reads back.
+fn head_boxes(window: &mut Window) -> String {
+    let heads = window.rendered_frame.hitboxes.iter().filter_map(|hitbox| match hitbox.identity.as_ref()?.last()? {
+        ElementId::NamedInteger(name, section) if name == "head" => Some(format!("head {section} {:?}", hitbox.bounds)),
+        _ => None,
+    });
+    heads.collect::<Vec<_>>().join("\n")
+}
+
+/// The frame shown and the boxes of the sticky roots after each of `wheels`, with the translate on or off, and what the translates told
+/// the owner.
+fn heads_after_wheels(cx: &mut TestAppContext, page: Page, patch: bool, wheels: &[f32]) -> (Vec<(String, String)>, crate::ScrollPatchCounters) {
+    let fixture = Fixture::open_with_builder(cx, page);
+    fixture.with_window(cx, |window| window.set_scroll_patch(patch));
+    let frames = wheels
+        .iter()
+        .map(|by| {
+            fixture.scroll(cx, 10., 12., *by);
+            (fixture.with_window(cx, shown_reachable), fixture.with_window(cx, head_boxes))
+        })
+        .collect();
+    (frames, fixture.counters(cx))
+}
+
+fn assert_the_heads_are_the_same(translated: &[(String, String)], built: &[(String, String)], counters: &crate::ScrollPatchCounters, what: &str) {
+    for (frame, (translated, built)) in translated.iter().zip(built).enumerate() {
+        assert!(translated.1 == built.1, "frame {frame}, {what}: the boxes of the sticky roots, {counters:?}\ntranslated:\n{}\nbuilt:\n{}", translated.1, built.1);
+        assert!(translated.0 == built.0, "frame {frame}, {what}, {counters:?}\n{}", super::retained::first_difference(&translated.0, &built.0));
+    }
+}
+
+#[gpui::test]
+fn a_sticky_root_stuck_at_a_line_outside_the_clip_is_built_where_it_is_stuck_and_not_moved(cx: &mut TestAppContext) {
+    // `top: -200px`: the header is stuck 200 above the scrollport, which is out of the clip, once the content has gone up 200. It is no
+    // more where the content has it there than a header stuck inside the clip is: moving it by the scroll gives its hitbox and the
+    // translation the owner is told a place that moves while the box does not.
+    let page = || {
+        let mut page = sectioned();
+        page.head_top = -200.;
+        page
+    };
+    let wheels = through_sections();
+    let (translated, counters) = heads_after_wheels(cx, page(), true, &wheels);
+    let (built, off) = heads_after_wheels(cx, page(), false, &wheels);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (wheels.len() as u64, wheels.len() as u64, 0), "{counters:?}");
+    assert_the_heads_are_the_same(&translated, &built, &counters, "stuck at -200");
+    // The header of the first section is stuck while the content has gone up between 200 and 500: from the 14th wheel of 15 to the 33rd.
+    assert!(counters.runs_rebuilt >= 19, "a header stuck outside the clip is built: {counters:?}");
+}
+
+#[gpui::test]
+fn a_sticky_root_stuck_at_a_scrollport_wider_than_the_clip_is_built_where_it_is_stuck_and_not_moved(cx: &mut TestAppContext) {
+    // The scroller is cut by a box around it: the top of its scrollport, where `top: 0` holds the header, is 50 above the clip.
+    let page = || {
+        let mut page = sectioned();
+        page.clipped_above = true;
+        page
+    };
+    let wheels = through_sections();
+    let (translated, counters) = heads_after_wheels(cx, page(), true, &wheels);
+    let (built, off) = heads_after_wheels(cx, page(), false, &wheels);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert!(counters.patched >= wheels.len() as u64 / 2 && counters.mispredicted == 0, "{counters:?}");
+    assert_the_heads_are_the_same(&translated, &built, &counters, "a scroller cut by a clip around it");
 }
 
 #[gpui::test]
