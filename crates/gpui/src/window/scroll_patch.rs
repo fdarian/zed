@@ -752,6 +752,10 @@ impl ScrollFrame {
     /// The roots of the scrollers' content that a stacking context holds, and the ones that are painted in the flow. The first are painted
     /// after the second, whatever their order among the runs.
     pub(super) fn runs_lifted(&self) -> (FxHashSet<GlobalElementId>, FxHashSet<GlobalElementId>) {
+        // Nothing is painted apart from the flow when no root is lifted, which is most scrollers: the ids are not copied for nothing.
+        if !self.runs.iter().any(|run| run.lifted) {
+            return Default::default();
+        }
         let (lifted, flow) = self.runs.iter().partition::<Vec<_>, _>(|run| run.lifted);
         (lifted.into_iter().map(|run| run.id.clone()).collect(), flow.into_iter().map(|run| run.id.clone()).collect())
     }

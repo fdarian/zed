@@ -1085,7 +1085,11 @@ impl Window {
             .splice(paint.start.root_key_listeners_index..paint.end.root_key_listeners_index, splice.key_listeners);
         frame.input_handlers.splice(paint.start.input_handlers_index..paint.end.input_handlers_index, splice.input_handlers);
         frame.cursor_styles.splice(paint.start.cursor_styles_index..paint.end.cursor_styles_index, splice.cursor_styles);
-        frame.tab_stops.splice(paint.start.tab_handle_index..paint.end.tab_handle_index, splice.tab_stops);
+        // The tab order is made again from the whole log by every splice of it: a part with no tab stop that puts none in is no change of it,
+        // and a root with nothing to tab to (a sticky header built again by a scroll) should not cost the tab stops of the page.
+        if paint.start.tab_handle_index != paint.end.tab_handle_index || !splice.tab_stops.is_empty() {
+            frame.tab_stops.splice(paint.start.tab_handle_index..paint.end.tab_handle_index, splice.tab_stops);
+        }
         #[cfg(any(test, feature = "test-support"))]
         {
             frame

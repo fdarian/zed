@@ -485,11 +485,10 @@ impl Window {
             self.next_frame.scroll.note_lifted_runs(ticket.runs_start, z);
             // A root that a stacking context holds is built again inside the lift it was prepainted in, which the context paints.
             if self.scroll_patch_keeps_run_places() && self.next_frame.scroll.runs.len() == ticket.runs_start + 1 {
-                let run = self.next_frame.scroll.runs[ticket.runs_start].id.clone();
-                if let Some(around) = self.capture_row_surroundings() {
-                    if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
-                        open.places.insert(run, RunPlace { prepaint: around.clone(), paint: Some(around), reaches: None });
-                    }
+                let frame = &mut self.next_frame.scroll;
+                let (run, around) = (frame.runs[ticket.runs_start].id.clone(), frame.runs[ticket.runs_start].around.clone());
+                if let (Some(around), Some(open)) = (around, frame.open.last_mut().filter(|open| open.div)) {
+                    open.places.insert(run, RunPlace { prepaint: around.clone(), paint: Some(around), reaches: None });
                 }
             }
             return;
