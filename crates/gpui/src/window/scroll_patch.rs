@@ -69,13 +69,14 @@ use super::patch::Surroundings;
 use super::patch_splice::{EntryPoint, HITBOXES, OPERATIONS, RowPart, Splice};
 use super::a11y::{A11yFate, A11yRowEdit, A11yRowParts, A11yScrollEdit};
 use super::retained::Effects;
-use crate::elements::{ListFrame, ReplayHook, RetainedPhase, RetainedState, ScrollMiss, ScrollSource};
+use crate::elements::{ListFrame, ReplayHook, RetainedState, ScrollMiss, ScrollSource};
 use crate::scene::{Extent, PaintOperation, RecordedReach, ReplayClip, TranslatedOperations};
 use crate::scroll_routing::ScrollerId;
 pub(crate) use crate::taffy::ScrollerPlace;
 use crate::{DefiniteLength, ListState};
 use rebuild::RunAgain;
 use shift::ShiftPlan;
+use std::cell::OnceCell;
 
 mod div;
 mod rebuild;
@@ -392,6 +393,10 @@ pub struct ScrollPatchCounters {
     /// The roots whose recording does not cover where the scroll put them and that stayed clear of the clip, which the frames moved as
     /// they were and did not build.
     pub runs_apart: u64,
+    /// The roots those frames found clipped away where they were and where they went, and the operations of theirs that
+    /// the scene did not replay in the frame (they stay in the log).
+    pub roots_unpainted: u64,
+    pub operations_unplayed: u64,
     /// The presentations whose damage carried a shift (see [`crate::FrameDamage`]), not the copies made: a platform
     /// may draw such a frame whole (a window that is not opaque, a composed window, a target that is not valid, a
     /// shift that does not fit the target).
@@ -473,9 +478,10 @@ pub(super) struct ScrollRun {
     /// The content mask around the root in prepaint, and whether an exact clip cut it.
     ambient: ContentMask<Pixels>,
     exact_clips: bool,
-    /// Where the root paints, for a root under a rounded `ambient`, and `None` when that is not
-    /// known or `ambient` is not rounded: a scroll puts the root where it is not clear of the
-    /// corners of `ambient` only if it is built.
+    /// Where the root paints (see [`Window::painted_reach`]), for a root of a `div` and for a root under a rounded
+    /// `ambient`, and `None` when that is not known or neither is the case. A scroll puts a root under a rounded
+    /// `ambient` where it is not clear of the corners only if it is built; a root of a `div` that a Region miss
+    /// would leave is put anyway only where this reach is clipped away.
     reach: Option<Bounds<Pixels>>,
     /// The content mask around the root in paint, which cuts its operations: the list's clip is in
     /// it and not in `ambient`.
@@ -486,18 +492,23 @@ pub(super) struct ScrollRun {
     hook: Option<ReplayHook>,
     /// Where the recording paints, worked out the first time a scroll moves the root and kept for as long as the
     /// recording is the same one.
-    recorded_reach: Option<(Rc<[PaintOperation]>, RecordedReach)>,
+    recorded_reach: RefCell<Option<(Rc<[PaintOperation]>, RecordedReach)>>,
+    /// The translate that last moved the root found it clipped away where it was and where it went, so the frame
+    /// holds operations of it that draw nothing and order nothing (see `write_scroll_moves`). Only that translate
+    /// says so: it is cleared at the start of the next, whichever roots it moves.
+    unpainted: bool,
 }
 
 impl ScrollRun {
     /// Whether the root is clipped away at `delta` from its recording, and so were it where it is put: every operation
     /// of it that the frame holds is then too, and a move to `delta` writes the same.
-    fn is_clipped_away_at(&mut self, source: &ScrollSource, delta: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
-        let reach = match &self.recorded_reach {
+    fn is_clipped_away_at(&self, source: &ScrollSource, delta: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
+        let mut cached = self.recorded_reach.borrow_mut();
+        let reach = match &*cached {
             Some((operations, reach)) if Rc::ptr_eq(operations, &source.operations) => *reach,
             _ => {
                 let reach = RecordedReach::of(&source.operations);
-                self.recorded_reach = Some((source.operations.clone(), reach));
+                *cached = Some((source.operations.clone(), reach));
                 reach
             }
         };
@@ -1141,6 +1152,7 @@ impl ScrollEntered {
 pub(crate) type ScrollPatchSettled = Rc<dyn Fn(&mut Window, &mut App, crate::ScrollKey)>;
 pub(crate) type ScrollPatchRegistries = Rc<dyn Fn(&Window) -> String>;
 pub(crate) type ScrollPatchRunning = Rc<dyn Fn(&Window, &App) -> Vec<ElementId>>;
+pub(crate) type ScrollPatchMoved = Rc<dyn Fn(&mut Window, &mut App, Point<Pixels>, &[GlobalElementId])>;
 
 /// What the owner of a window gives it to build the retained roots of a `div` scroller where they are, see
 /// [`Window::set_scroll_patch_builder`].
@@ -1166,6 +1178,7 @@ pub(crate) struct ScrollPatchWindow {
     removals: Option<ScrollPatchRemovals>,
     running: Option<ScrollPatchRunning>,
     builder: Option<Rc<dyn ScrollPatchBuilder>>,
+    moved: Option<ScrollPatchMoved>,
     /// The rows being built are built to be measured and not painted ([`Window::is_measuring_rows`]).
     measuring_rows: bool,
     predicted: Option<Prediction>,
@@ -1239,6 +1252,16 @@ impl Window {
     /// frame is built has no effect until the next.
     pub fn set_scroll_patch_builder(&mut self, builder: Option<Rc<dyn ScrollPatchBuilder>>) {
         self.scroll_patch.builder = builder;
+    }
+
+    /// Lets the owner of the window move what it keeps outside the frame for the roots a translate moves, once per translate and
+    /// not once per root: `moved` is given how far each of them moved from where the frame shown had it (the same for all), and
+    /// the roots, in the order of the frame, among them the ones that are clipped away where they were and where they go. Only a
+    /// root that has a replay hook ([`Retained::on_replay_translated`]) is among them. It runs after the callbacks of the thumbs
+    /// and before the `on_scroll_translated` callback of a scroller of a `div`; the registries of the owner are as the frame shown
+    /// left them until it runs.
+    pub fn set_scroll_patch_moved(&mut self, moved: Option<Rc<dyn Fn(&mut Window, &mut App, Point<Pixels>, &[GlobalElementId])>>) {
+        self.scroll_patch.moved = moved;
     }
 
     /// Whether the rows being built are built to be measured and not painted: the overdraw of the list that scrolled, before a frame
@@ -1464,7 +1487,8 @@ impl Window {
             reach,
             replayed,
             hook,
-            recorded_reach: None,
+            recorded_reach: RefCell::new(None),
+            unpainted: false,
         });
     }
 
@@ -2255,12 +2279,14 @@ impl Window {
     }
 
     /// How the run at `index` is put `shift` further: made from its recording, and checked before anything is written.
+    /// `places` is, for a root of a `div`, where the frame holds each of its hitboxes, made when a root needs it: a root
+    /// whose hitboxes are in the range its run holds, in order, is put by the range as a row of a list is.
     fn plan_run_move(
         &self,
         index: usize,
         run: &ScrollRun,
         shift: Point<Pixels>,
-        places: Option<&FxHashMap<HitboxId, usize>>,
+        places: Option<&OnceCell<FxHashMap<HitboxId, usize>>>,
     ) -> Result<ScrollMove, ScrollApplyDecline> {
         let total = run.delta + shift;
         let source = self.peek_element_state(&run.id, |state: &RetainedState| {
@@ -2271,12 +2297,17 @@ impl Window {
             return Err(ScrollApplyDecline::Operations);
         }
         let clip = self.replay_clip(&run.paint_mask);
-        let hitbox_at = match places {
+        let hitboxes = &self.rendered_frame.hitboxes;
+        let by_range = places.is_none()
+            || hitboxes.get(run.hitboxes.clone()).is_some_and(|held| {
+                held.len() == run.hitbox_ids.len() && held.iter().zip(&run.hitbox_ids).all(|(hitbox, id)| hitbox.id == *id)
+            });
+        let hitbox_at = match places.filter(|_| !by_range) {
             None => {
                 if source.hitboxes.hitboxes.len() != run.hitboxes.len() {
                     return Err(ScrollApplyDecline::Hitboxes);
                 }
-                for (recorded, shown) in source.hitboxes.hitboxes.iter().zip(&self.rendered_frame.hitboxes[run.hitboxes.clone()]) {
+                for (recorded, shown) in source.hitboxes.hitboxes.iter().zip(&hitboxes[run.hitboxes.clone()]) {
                     if recorded.id != shown.id || (recorded.unclipped && !total.is_zero()) {
                         return Err(ScrollApplyDecline::Hitboxes);
                     }
@@ -2287,6 +2318,7 @@ impl Window {
                 if source.hitboxes.hitboxes.len() != run.hitbox_ids.len() {
                     return Err(ScrollApplyDecline::Hitboxes);
                 }
+                let places = places.get_or_init(|| self.hitbox_places());
                 let mut at = Vec::with_capacity(run.hitbox_ids.len());
                 for (recorded, id) in source.hitboxes.hitboxes.iter().zip(&run.hitbox_ids) {
                     match places.get(id) {
@@ -2786,6 +2818,9 @@ impl Window {
     ) {
         let scale_factor = self.scale_factor;
         let mut roots = Vec::with_capacity(moves.len());
+        for run in &mut self.rendered_frame.scroll.runs {
+            run.unpainted = false;
+        }
         self.damage.begin(&self.rendered_frame.scene);
         // What the rows paint before and after, which is the damage unless the translate is a shift of the list's
         // pixels: then it is told to the ledger as that, with the rest of the scene that is not a copy.
@@ -2807,6 +2842,11 @@ impl Window {
                     frame.scene.paint_operations[run.ops.clone()].iter().all(PaintOperation::changes_no_pixel_or_order),
                     "the frame holds operations of a root that is clipped away that change the picture"
                 );
+                debug_assert!(
+                    crate::scene::operations_are_balanced(&frame.scene.paint_operations[run.ops.clone()]),
+                    "a root's operations open what they close"
+                );
+                run.unpainted = true;
             } else {
                 moved_extents.extend(frame.scene.paint_operations[run.ops.clone()].iter().map(PaintOperation::extent));
                 TranslatedOperations::new(&movement.source.operations, after, &movement.clip)
@@ -2836,7 +2876,7 @@ impl Window {
             let moved_by = movement.total - run.delta;
             run.reach = run.reach.map(|reach| Bounds::new(reach.origin + moved_by, reach.size));
             run.delta = movement.total;
-            roots.push((run.id.clone(), movement.total, run.hook.clone()));
+            roots.push((run.id.clone(), movement.total, run.hook.is_some()));
         }
         for ix in &prediction.loose {
             let operation = &mut self.rendered_frame.scene.paint_operations[*ix];
@@ -2922,7 +2962,14 @@ impl Window {
             self.platform_window.a11y_tree_update(update);
         }
         let frame = &mut self.rendered_frame;
-        frame.scene.rebuild_moved();
+        // After the splices, which move the operations of the roots that stay. The roots that were put in by them are
+        // built, and none is flagged.
+        let mut unpainted: Vec<Range<usize>> =
+            frame.scroll.runs.iter().filter(|run| run.unpainted && !run.ops.is_empty()).map(|run| run.ops.clone()).collect();
+        unpainted.sort_unstable_by_key(|range| range.start);
+        frame.scene.rebuild_moved(&unpainted);
+        self.scroll_patch.counters.roots_unpainted += unpainted.len() as u64;
+        self.scroll_patch.counters.operations_unplayed += unpainted.iter().map(Range::len).sum::<usize>() as u64;
         self.damage.end(&frame.scene);
         frame.hitboxes_changed();
         if let Some(list) = frame.scroll.lists.iter_mut().find(|list| list.id == prediction.list) {
@@ -2937,14 +2984,18 @@ impl Window {
         for moved in bars {
             moved(self, cx);
         }
-        for (id, total, hook) in roots {
+        let mut hooked = Vec::with_capacity(roots.len());
+        for (id, total, has_hook) in roots {
             let key = (id, TypeId::of::<RetainedState>());
             self.retained_state_mut(&key)
                 .expect("a root that a scroll patch moves has its state")
                 .scrolled_to(total);
-            if let Some(hook) = hook {
-                hook(RetainedPhase::Scrolled(prediction.shift), total, self, cx);
+            if has_hook {
+                hooked.push(key.0);
             }
+        }
+        if let Some(moved) = self.scroll_patch.moved.clone() {
+            moved(self, cx, prediction.shift, &hooked);
         }
         if let Some((owner, translation)) = translated {
             (owner.run)(self, cx, translation);

@@ -290,6 +290,9 @@ impl<Tree: LayoutTableContainer> Table<'_, Tree> {
 
     /// Sets the layout of a node that is not laid out by an algorithm of its own
     pub(super) fn set_plain_layout(&mut self, node: NodeId, order: u32, location: Point<f32>, size: Size<f32>) {
+        // The node has no cache entry unless the tree is told: nobody asks a row or a row group for a layout, so the node would
+        // read as one nothing laid out, and as a layout that is never settled to whatever retains it.
+        self.tree.set_plain_layout_done(node, size);
         self.tree.set_unrounded_layout(
             node,
             &Layout {

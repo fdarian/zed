@@ -4200,3 +4200,75 @@ mod cell_baselines {
         );
     }
 }
+
+/// A row group and a row the table lays out itself hold a layout result (`TaffyTree::dirty`), so that whatever retains the
+/// nodes of a page can tell a row that was laid out from one that was not, and a change below them clears it as for any node.
+mod plain_layout_result {
+    use super::*;
+
+    struct Page {
+        tree: TaffyTree<()>,
+        table: NodeId,
+        group: NodeId,
+        rows: [NodeId; 2],
+        cells: [NodeId; 2],
+    }
+
+    fn page() -> Page {
+        let mut tree: TaffyTree<()> = TaffyTree::new();
+        let cell = |tree: &mut TaffyTree<()>, height: f32| {
+            let content = tree.new_leaf(Style { size: Size::from_lengths(40.0, height), ..block() }).unwrap();
+            tree.new_with_children(Style { table_role: TableRole::Cell { col_span: 1, row_span: 1 }, ..block() }, &[content]).unwrap()
+        };
+        let cells = [cell(&mut tree, 10.0), cell(&mut tree, 20.0)];
+        let row = |tree: &mut TaffyTree<()>, cell: NodeId| {
+            tree.new_with_children(Style { table_role: TableRole::Row, ..block() }, &[cell]).unwrap()
+        };
+        let rows = [row(&mut tree, cells[0]), row(&mut tree, cells[1])];
+        let group = tree
+            .new_with_children(Style { table_role: TableRole::RowGroup(RowGroupKind::Body), ..block() }, &rows)
+            .unwrap();
+        let table = tree.new_with_children(Style { display: Display::Table, ..Style::default() }, &[group]).unwrap();
+        let root = tree.new_with_children(Style { size: Size { width: length(200.0), height: auto() }, ..block() }, &[table]).unwrap();
+        lay_out(&mut tree, root);
+        Page { tree, table, group, rows, cells }
+    }
+
+    fn lay_out(tree: &mut TaffyTree<()>, root: NodeId) {
+        tree.compute_layout(root, Size { width: AvailableSpace::Definite(200.0), height: AvailableSpace::MaxContent }).unwrap();
+    }
+
+    fn root_of(page: &Page) -> NodeId {
+        page.tree.parent(page.table).unwrap()
+    }
+
+    #[test]
+    fn a_row_and_a_row_group_are_not_dirty_after_the_table_laid_them_out() {
+        let page = page();
+        for node in [page.group, page.rows[0], page.rows[1], page.cells[0], page.table] {
+            assert!(!page.tree.dirty(node).unwrap(), "{node:?}");
+        }
+        assert_eq!(page.tree.layout(page.rows[1]).unwrap().location.y, 10.0);
+    }
+
+    #[test]
+    fn a_change_in_a_cell_dirties_its_row_its_group_and_the_table_and_a_layout_restores_them() {
+        let mut page = page();
+        let generation = page.tree.layout_generation(page.rows[0]).unwrap();
+        let taller = Style { size: Size::from_lengths(40.0, 30.0), ..block() };
+        let content = page.tree.child_at_index(page.cells[0], 0).unwrap();
+        page.tree.set_style(content, taller).unwrap();
+        for node in [page.cells[0], page.rows[0], page.group, page.table] {
+            assert!(page.tree.dirty(node).unwrap(), "{node:?} is dirty");
+        }
+        assert!(page.tree.layout_generation(page.rows[0]).unwrap() > generation, "the row's result is another one");
+        assert!(!page.tree.dirty(page.rows[1]).unwrap(), "a row the change is not below is as it was");
+        let root = root_of(&page);
+        lay_out(&mut page.tree, root);
+        for node in [page.rows[0], page.rows[1], page.group, page.table, page.cells[0]] {
+            assert!(!page.tree.dirty(node).unwrap(), "{node:?} is laid out again");
+        }
+        assert_eq!(page.tree.layout(page.rows[0]).unwrap().size.height, 30.0);
+        assert_eq!(page.tree.layout(page.rows[1]).unwrap().location.y, 30.0);
+    }
+}

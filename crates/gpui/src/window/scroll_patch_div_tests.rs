@@ -1,7 +1,7 @@
 //! The frames drawn after the wheel moves a `div` scroller (see [`super::scroll_patch::div`]): the ones that move
 //! what the roots recorded and build nothing are the frames built whole, and each thing that cannot be moved says why.
 
-use super::scroll_patch_tests::{runs_shown, shown};
+use super::scroll_patch_tests::{runs_shown, shown, shown_reachable};
 use crate::{
     AnyWindowHandle, App, AppContext as _, ElementId, PatchDecline, Bounds, Context, Edges, InteractiveElement, IntoElement, MouseMoveEvent, ParentElement,
     PlatformInput, Render, ScrollDelta, ScrollHandle, ScrollPatchBuilder, ScrollPatchCause, ScrollPatchReason, ScrollThumbMiss, ScrollWheelEvent,
@@ -1566,6 +1566,27 @@ fn a_root_left_unwritten_comes_in_as_the_frame_built_whole(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn roots_the_scene_does_not_replay_come_back_into_view_as_the_frame_built_whole_after_many_translates(cx: &mut TestAppContext) {
+    // Down until the roots at the top are far above the clip, back until the roots at the bottom are far below it, and down
+    // again: a root is clipped away through many translates, with its operations left out of what the scene replays, and
+    // then is put in view.
+    let wheels: Vec<f32> = [4.; 20].into_iter().chain([-4.; 24]).chain([4.; 8]).collect();
+    for (what, vary) in [("a box that holds the roots", (|_: &mut Page| {}) as fn(&mut Page)), ("roots that are stacking contexts", |page| page.row_context = true)] {
+        let page = || {
+            let mut page = Page::standard();
+            vary(&mut page);
+            page
+        };
+        let (translated, counters) = after_wheels(cx, page(), true, &wheels);
+        let (built, _) = after_wheels(cx, page(), false, &wheels);
+        assert!(counters.patched >= 30, "{what}: {counters:?}");
+        assert_eq!(counters.mispredicted, 0, "{what}: {counters:?}");
+        assert!(counters.roots_unpainted > 0 && counters.operations_unplayed >= counters.roots_unpainted, "{what}: no root was left out of the scene: {counters:?}");
+        assert_the_same(&translated, &built, &counters, what);
+    }
+}
+
+#[gpui::test]
 fn a_root_that_holds_an_escaped_box_is_written_while_it_stays_clipped_away(cx: &mut TestAppContext) {
     // Where the box widens the groups to is a place in the frame even when it is clipped away (an empty rectangle
     // at a point still widens a group to the point), so the root is put where it is as before and is not left.
@@ -1594,6 +1615,70 @@ fn a_root_that_holds_an_escaped_box_is_written_while_it_stays_clipped_away(cx: &
     let (built, _) = after_wheels(cx, page(), false, &wheels);
     assert_eq!(counters.mispredicted, 0, "{counters:?}");
     assert_the_same(&translated, &built, &counters, "roots that hold an escaped box");
+}
+
+/// How far past the clip a root is put before the region of its recording stops covering the clip: 2 overscans, 2 clips and
+/// the reach of the root past the clip (a row, as the roots are culled by the box they have) on each side.
+const REGION_TRIP: f32 = 2. * OVERSCAN + 2. * VIEW + ROW;
+
+/// A page scrolled down by 900 that holds only roots below the clip (the first at 120), as an owner that unmounts what is far
+/// does: they are recorded in a region that reaches [`REGION_TRIP`] below the clip and above it.
+fn roots_below(culls: bool) -> Page {
+    let page = Page { culls, ..Page::standard() };
+    page.removed.borrow_mut().extend((0..ROWS).filter(|ix| !(34..=44).contains(ix)));
+    page.handle.set_offset(point(px(0.), px(-900.)));
+    page
+}
+
+/// The frames shown after 40 wheels of 12 that put the roots further down: after 36 of them the region of the recordings no
+/// longer covers the clip, and every root is still below it. Compared by the hitboxes that can be reached, as the verifier does.
+fn after_wheels_up(cx: &mut TestAppContext, page: Page, patch: bool) -> (Vec<String>, crate::ScrollPatchCounters) {
+    const WHEELS: usize = 40;
+    const BY: f32 = 12.;
+    assert!(WHEELS as f32 * BY > REGION_TRIP);
+    let fixture = Fixture::open(cx, page);
+    fixture.with_window(cx, |window| window.set_scroll_patch(patch));
+    let frames = (0..WHEELS)
+        .map(|_| {
+            fixture.scroll(cx, 10., 12., -BY);
+            fixture.with_window(cx, shown_reachable)
+        })
+        .collect();
+    (frames, fixture.counters(cx))
+}
+
+#[gpui::test]
+fn a_root_put_past_its_region_while_it_is_clipped_away_is_put_as_the_frame_built_whole_has_it(cx: &mut TestAppContext) {
+    let (translated, counters) = after_wheels_up(cx, roots_below(true), true);
+    let (built, _) = after_wheels_up(cx, roots_below(true), false);
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (40, 40, 0), "{counters:?}");
+    assert_eq!(region_misses(&counters), 0, "{counters:?}");
+    assert_the_same(&translated, &built, &counters, "roots put past their region while clipped away");
+}
+
+#[gpui::test]
+fn a_root_whose_reach_is_not_known_that_is_put_past_its_region_is_built(cx: &mut TestAppContext) {
+    // A root whose owner does not say how far it draws outside its box has no reach to keep clear of the clip.
+    let (translated, counters) = after_wheels_up(cx, roots_below(false), true);
+    let (built, _) = after_wheels_up(cx, roots_below(false), false);
+    assert!(counters.held_cause(ScrollPatchCause::RegionTop) > 0, "{counters:?}");
+    assert_the_same(&translated, &built, &counters, "roots with no reach");
+}
+
+#[gpui::test]
+fn a_root_put_past_its_region_where_it_is_not_clipped_away_is_built(cx: &mut TestAppContext) {
+    // A wheel that puts the roots in the clip further than the region of their recordings reaches past the clip
+    // ([`REGION_TRIP`]) leaves them clipped away, but they were not clipped away where they were: not a translate.
+    let fixture = Fixture::open(cx, Page::standard());
+    for _ in 0..6 {
+        fixture.scroll(cx, 10., 12., 50.);
+    }
+    let before = fixture.counters(cx);
+    fixture.scroll(cx, 10., 12., REGION_TRIP + 70.);
+    let counters = fixture.counters(cx);
+    assert_eq!(counters.frames, before.frames + 1, "{counters:?}");
+    assert_eq!(counters.patched, before.patched, "{before:?} {counters:?}");
+    assert_eq!(region_misses(&counters), region_misses(&before) + 1, "{before:?} {counters:?}");
 }
 
 /// The frame shown after each wheel, when the owner took the roots of `steps` out of the tree before it, with the translate on or off.

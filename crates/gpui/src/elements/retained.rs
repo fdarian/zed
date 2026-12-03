@@ -96,6 +96,7 @@ pub fn retained(
         translates: false,
         lift_z: None,
         cull_outset: None,
+        reach_outset: None,
         overscan: None,
         patchable: false,
         relayout: false,
@@ -145,13 +146,6 @@ pub enum RetainedPhase {
     /// when it was built, at the place the context paints the element; inside the brackets of the
     /// recordings that are open around the subtree when it is replayed.
     LiftedPaint(u32),
-    /// A frame that moved the rows of a list in place (`window::scroll_patch`) put
-    /// the subtree, which the frame shown already had, another place: the listener is given how
-    /// far from where it was recorded it is now, as for [`RetainedPhase::Prepaint`], and this is
-    /// how far it moved from where the frame shown had it. What the frame shown wrote of the
-    /// subtree outside the frame is where the frame shown put it, and is moved by this much
-    /// (not written again: that would write it twice).
-    Scrolled(Point<Pixels>),
 }
 
 type Build = Box<dyn FnOnce(&mut Window, &mut App) -> AnyElement>;
@@ -167,6 +161,7 @@ pub struct Retained {
     translates: bool,
     lift_z: Option<i32>,
     cull_outset: Option<Edges<Pixels>>,
+    reach_outset: Option<Edges<Pixels>>,
     overscan: Option<Pixels>,
     patchable: bool,
     relayout: bool,
@@ -237,6 +232,15 @@ impl Retained {
     /// ([`Element::cull_outset`]). The owner vouches for the whole subtree, as that asks.
     pub fn cull_outset(mut self, outset: Option<Edges<Pixels>>) -> Self {
         self.cull_outset = outset;
+        self
+    }
+
+    /// Says how far past its box the subtree draws and is hit where layout puts it, for a scroll that puts the subtree
+    /// elsewhere without building it to tell whether it is clear of the clip. It is [`Self::cull_outset`] for a subtree
+    /// the parent cannot place from its own box (an `absolute` one): the layout of the page places it, so the reach is
+    /// still bounded by what is painted. The owner vouches for the whole subtree. Never used to cull.
+    pub fn reach_outset(mut self, outset: Option<Edges<Pixels>>) -> Self {
+        self.reach_outset = outset;
         self
     }
 
@@ -770,11 +774,18 @@ impl Element for Retained {
         window.layout_scope = outer_scope;
         if let Some(hitboxes_start) = scroll_run {
             // Where a scroll puts the root is judged against the rounded corners of what holds it
-            // from here: see `ScrollRun::reach`.
-            let reach = window.content_mask().is_rounded().then(|| {
-                let root = self.root(global_id, window);
-                window.painted_reach(root, bounds, self.cull_outset)
-            });
+            // from here, and a root of a `div` against the clip: see `ScrollRun::reach`.
+            // A subtree built in a pass that retention is not allowed in (the second of a frame that is
+            // built again) has no reach: a scroll that finds the run without one holds the frame
+            // (`ScrollMiss::Unrecorded`) before it reads one. Its element state is not dropped with the
+            // pass (`discard_pass`), so `peek_root` may still return the state of an abandoned pass or of the
+            // frame before, whose root is not a layout node of this pass, or is gone: the reach is only read
+            // where this pass wrote the state.
+            let reach = ((window.content_mask().is_rounded() || window.scroll_patch_in_div())
+                && window.retention_allowed())
+                .then(|| self.peek_root(global_id, window))
+                .flatten()
+                .map(|root| window.painted_reach(root, bounds, self.reach_outset.or(self.cull_outset)));
             window.scroll_patch_end_root_prepaint(
                 global_id,
                 hitboxes_start,
@@ -1310,6 +1321,11 @@ impl Retained {
         window
             .peek_element_state(global_id, |state: &RetainedState| state.root)
             .expect("a subtree being prepainted has its state")
+    }
+
+    /// The layout node of the subtree, or `None` for one built where retention is not allowed, which keeps no state.
+    fn peek_root(&self, global_id: &GlobalElementId, window: &mut Window) -> Option<LayoutId> {
+        window.peek_element_state(global_id, |state: &RetainedState| state.root)
     }
 
     /// Prepaint of a subtree that was not built for layout: replay it if it is where it was
