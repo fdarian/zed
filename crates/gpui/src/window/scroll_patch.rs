@@ -66,7 +66,7 @@
 
 use super::*;
 use super::patch::Surroundings;
-use super::patch_splice::{EntryPoint, HITBOXES, OPERATIONS, RowPart, Splice};
+use super::patch_splice::{EntryPoint, HITBOXES, LiftedAgain, OPERATIONS, RowPart, Splice};
 use super::a11y::{A11yFate, A11yRowEdit, A11yRowParts, A11yScrollEdit};
 use super::retained::Effects;
 use crate::elements::{ListFrame, ReplayHook, RetainedState, ScrollMiss, ScrollSource};
@@ -500,6 +500,20 @@ pub(super) struct ScrollRun {
 }
 
 impl ScrollRun {
+    /// Whether the root is clipped away at `before` from its recording, at `after`, and at every place between.
+    fn is_clipped_away_between(&self, source: &ScrollSource, before: Point<ScaledPixels>, after: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
+        let mut cached = self.recorded_reach.borrow_mut();
+        let reach = match &*cached {
+            Some((operations, reach)) if Rc::ptr_eq(operations, &source.operations) => *reach,
+            _ => {
+                let reach = RecordedReach::of(&source.operations);
+                *cached = Some((source.operations.clone(), reach));
+                reach
+            }
+        };
+        reach.is_clipped_away_along(before, after, clip)
+    }
+
     /// Whether the root is clipped away at `delta` from its recording, and so were it where it is put: every operation
     /// of it that the frame holds is then too, and a move to `delta` writes the same.
     fn is_clipped_away_at(&self, source: &ScrollSource, delta: Point<ScaledPixels>, clip: &ReplayClip) -> bool {
@@ -668,6 +682,22 @@ impl RowSurroundings {
     }
 }
 
+/// Where a root of a scroller begins to prepaint.
+pub(crate) struct RootMark {
+    hitboxes: usize,
+    stickies: u32,
+}
+
+impl RunEdit {
+    /// The runs that come in were made for the operations of the frame as they were planned, and `by` operations were put in the flow before
+    /// them since.
+    pub(super) fn move_painted_ops(&mut self, by: isize) {
+        for run in &mut self.added {
+            run.ops = shifted(&run.ops, by);
+        }
+    }
+}
+
 /// What a frame knows for the frame after it to be translated from.
 #[derive(Default)]
 pub(crate) struct ScrollFrame {
@@ -717,6 +747,13 @@ impl ScrollFrame {
 
     pub(crate) fn run_count(&self) -> usize {
         self.runs.len()
+    }
+
+    /// The roots of the scrollers' content that a stacking context holds, and the ones that are painted in the flow. The first are painted
+    /// after the second, whatever their order among the runs.
+    pub(super) fn runs_lifted(&self) -> (FxHashSet<GlobalElementId>, FxHashSet<GlobalElementId>) {
+        let (lifted, flow) = self.runs.iter().partition::<Vec<_>, _>(|run| run.lifted);
+        (lifted.into_iter().map(|run| run.id.clone()).collect(), flow.into_iter().map(|run| run.id.clone()).collect())
     }
 
     /// The runs from `from` on were handed to a stacking context.
@@ -775,7 +812,10 @@ impl ScrollFrame {
 
     /// Takes out and puts in the runs of rows that left and came in, and moves the ones after them by how
     /// much the hitboxes and the operations of the frame grew or shrank.
-    pub(super) fn edit_runs(&mut self, edit: RunEdit, hitboxes: isize, operations: isize, part: (&Range<usize>, &Range<usize>)) {
+    ///
+    /// With `paint_apart` the part is painted by a stacking context, after the roots in the flow around it: a root in the flow that has no
+    /// operations where the part is put is before it, whatever its place among the runs.
+    pub(super) fn edit_runs(&mut self, edit: RunEdit, hitboxes: isize, operations: isize, part: (&Range<usize>, &Range<usize>), paint_apart: bool) {
         let after = edit.from + edit.added.len();
         for div in &mut self.divs {
             if edit.by_position {
@@ -790,7 +830,7 @@ impl ScrollFrame {
             let follows_from = edit.from + edit.removed;
             for (at, run) in self.runs.iter_mut().enumerate() {
                 run.hitboxes = moved_past(&run.hitboxes, part.0, hitboxes, at >= follows_from);
-                run.ops = moved_past(&run.ops, part.1, operations, at >= follows_from);
+                run.ops = moved_past(&run.ops, part.1, operations, at >= follows_from && (run.lifted || !paint_apart));
             }
             self.runs.splice(edit.from..edit.from + edit.removed, edit.added);
             return;
@@ -1423,22 +1463,27 @@ impl Window {
     /// A relocatable root is about to prepaint: where its hitboxes begin, if it is a row of a list
     /// that is being prepainted. A root inside the recording of another is no row: it keeps no
     /// recording of its own, and the recording around it is what a scroll moves.
-    pub(crate) fn scroll_patch_begin_root(&self) -> Option<usize> {
+    pub(crate) fn scroll_patch_begin_root(&self) -> Option<RootMark> {
         let frame = &self.next_frame.scroll;
         (self.scroll_patch_records()
             && frame.open.last().is_some_and(|open| open.div || frame.row.is_some())
             && !self.is_recording_any_relocation())
-        .then(|| self.next_frame.hitboxes.len())
+        .then(|| RootMark { hitboxes: self.next_frame.hitboxes.len(), stickies: self.retained.sticky.get() })
     }
 
     pub(crate) fn scroll_patch_end_root_prepaint(
         &mut self,
         id: &GlobalElementId,
-        hitboxes_start: usize,
+        mark: RootMark,
         replayed: bool,
         hook: Option<ReplayHook>,
         reach: Option<Bounds<Pixels>>,
     ) {
+        // The sticky boxes the root placed are the root's, which the recording holds and a translate decides by: they are not what the
+        // scroller holds besides its roots ([`Window::scroll_patch_end_div`]).
+        let stickies = self.retained.sticky.get().wrapping_sub(mark.stickies);
+        self.retained.sticky_in_roots.set(self.retained.sticky_in_roots.get().wrapping_add(stickies));
+        let hitboxes_start = mark.hitboxes;
         let delta = if replayed {
             let placed = self.peek_element_state(id, |state: &RetainedState| state.placed_by());
             match placed.flatten() {
@@ -1496,7 +1541,7 @@ impl Window {
     /// a row of a list.
     pub(crate) fn scroll_patch_begin_paint(&self) -> Option<usize> {
         let frame = &self.next_frame.scroll;
-        (self.scroll_patch_records() && frame.painted < frame.runs.len()).then(|| self.next_frame.scene.len())
+        (self.scroll_patch_records() && !frame.runs.is_empty()).then(|| self.next_frame.scene.len())
     }
 
     pub(crate) fn scroll_patch_end_root_paint(&mut self, id: &GlobalElementId, ops_start: usize) {
@@ -1508,6 +1553,11 @@ impl Window {
             frame.runs[from + offset].ops = ops_start..end;
             frame.runs[from + offset].paint_mask = paint_mask;
             frame.painted = from + offset + 1;
+        } else if let Some(run) = frame.runs[..from].iter_mut().find(|run| run.id == *id && run.ops.is_empty()) {
+            // A root that a stacking context paints is painted after the ones in the flow around it, which come after it in the order they
+            // are prepainted in.
+            run.ops = ops_start..end;
+            run.paint_mask = paint_mask;
         }
     }
 
@@ -1805,7 +1855,7 @@ impl Window {
                 let place = self
                     .peek_element_state(&run.id, |state: &RetainedState| {
                         let reach = run.reach.map(|reach| Bounds::new(reach.origin + shift, reach.size));
-                        state.would_place(total, &run.ambient, run.exact_clips, reach)
+                        state.would_place(total, &run.ambient, run.exact_clips, reach, false)
                     })
                     .unwrap_or(Err(ScrollMiss::Unrecorded));
                 (run, total, place)

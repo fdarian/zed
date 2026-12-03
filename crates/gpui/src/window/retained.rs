@@ -601,6 +601,8 @@ pub(crate) struct RetainedWindow {
     // Counts of what a recording cannot move, which tick through a shared reference: they are
     // noted where the window is only read.
     pub(crate) sticky: Cell<u32>,
+    /// How many of those a root of a scroller placed while it was prepainted.
+    pub(crate) sticky_in_roots: Cell<u32>,
     pub(crate) unframed_escapes: Cell<u32>,
     pub(crate) positioned_captures: Cell<u32>,
     pub(crate) nested_scrolls: Cell<u32>,
@@ -861,6 +863,11 @@ impl Effects {
         add(self.input_handlers != later.input_handlers, NonRelocatable::InputHandler);
         add(self.nested_scrolls != later.nested_scrolls, NonRelocatable::NestedScroll);
         reasons
+    }
+
+    /// [`Self::blockers`] without the sticky boxes: a root that is built again where a scroll puts it is what decides where they end up.
+    pub(super) fn blockers_but_sticky(&self, later: &Effects) -> u16 {
+        self.blockers(later) & !blocker_bit(NonRelocatable::Sticky)
     }
 
     /// The reasons the counts of `self` and `later` differ in, as a set of [`NonReusable`]

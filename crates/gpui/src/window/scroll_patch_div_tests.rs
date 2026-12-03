@@ -16,6 +16,7 @@ const ROW: f32 = 30.;
 const VIEW: f32 = 100.;
 const ROWS: usize = 100;
 const OVERSCAN: f32 = 100.;
+const HEAD: f32 = 20.;
 
 /// A thumb for the scroller of `length` at `alpha`, that lies along it as far down as it is scrolled. The cells are what
 /// the bar would be in the next frame, which a test changes to say the thumb cannot be put there.
@@ -123,6 +124,12 @@ struct Page {
     told: Rc<RefCell<Vec<crate::Point<crate::Pixels>>>>,
     /// A retained root above the scroller that a patch lays out again (`after_translates_and_a_relayout_patch`), if the page has one.
     unit: Option<Rc<Unit>>,
+    /// The roots are held in sections of this many, each with a root that is a sticky box at the top of it (`top: 0`), which a stacking
+    /// context holds. The roots are in the flow, in boxes that are no roots.
+    sections: Option<usize>,
+    /// How many times the page rendered: the key of a sticky root, which is never put back from where it was, as the frame that builds it
+    /// again decides where it is stuck.
+    renders: Rc<Cell<u64>>,
 }
 
 const UNIT: &str = "unit";
@@ -161,6 +168,7 @@ impl Unit {
 impl Render for Page {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         let page = self.clone();
+        self.renders.set(self.renders.get() + 1);
         // A view that renders draws every commit.
         page.pending.borrow_mut().clear();
         page.entered.borrow_mut().clear();
@@ -247,7 +255,13 @@ impl Render for Page {
             None => scroller,
         };
 
-        let content = if self.spacer {
+        let content = if let Some(per_section) = self.sections {
+            let sections = (0..ROWS / per_section).map(|section| {
+                let roots = (section * per_section..(section + 1) * per_section).map(|ix| page.row(ix));
+                div().id(("section", section)).children(std::iter::once(page.head(section)).chain(roots))
+            });
+            scroller.children(sections)
+        } else if self.spacer {
             let spacer = div().relative();
             let mut spacer = if self.horizontal { spacer.w(px(ROW * ROWS as f32)).h_full() } else { spacer.w_full().h(px(ROW * ROWS as f32)) };
             if let Some(border) = &self.border_top {
@@ -324,6 +338,22 @@ impl Page {
             at = last + 1;
         }
         groups
+    }
+
+    /// The sticky root at the top of the section `section`.
+    fn head(&self, section: usize) -> crate::AnyElement {
+        let hitboxes = self.hitboxes;
+        let mut head = retained(("head", section), self.renders.get(), move |_, _| {
+            let mut head = div().id(("head", section)).w(px(80.)).h(px(HEAD)).bg(crate::hsla(0.6, 0.5, 0.3, 1.));
+            head.style().position = Some(Position::Sticky);
+            head.style().inset.top = Some(px(0.).into());
+            let head = if hitboxes { head.always_hitbox() } else { head };
+            head.into_any_element()
+        });
+        if let Some(overscan) = self.overscan {
+            head = head.relocatable(px(overscan));
+        }
+        head.lift_z(0).into_any_element()
     }
 
     /// The box of 1 px after the root `ix`.
@@ -407,12 +437,13 @@ struct PageBuilder {
 
 impl ScrollPatchBuilder for PageBuilder {
     fn knows(&self, id: &ElementId, _: &App) -> bool {
-        self.knows && matches!(id, ElementId::NamedInteger(name, _) if name == "row")
+        self.knows && matches!(id, ElementId::NamedInteger(name, _) if name == "row" || name == "head")
     }
 
     fn build(&self, id: &ElementId, _: &mut Window, _: &mut App) -> Option<crate::AnyElement> {
         match id {
             ElementId::NamedInteger(name, ix) if name == "row" && self.builds => Some(self.page.row(*ix as usize)),
+            ElementId::NamedInteger(name, section) if name == "head" && self.builds => Some(self.page.head(*section as usize)),
             _ => None,
         }
     }
@@ -573,6 +604,8 @@ impl Page {
             border_top: None,
             told: Rc::default(),
             unit: None,
+            sections: None,
+            renders: Rc::default(),
             above: 0.,
         }
     }
@@ -1459,6 +1492,143 @@ fn what_holds_the_content_in_an_order_of_its_own_is_layered(cx: &mut TestAppCont
         assert_eq!((counters.frames, counters.eligible), (1, 0), "{counters:?}");
         assert_eq!(counters.held_cause(ScrollPatchCause::Layered), 1, "a stacking context: {counters:?}");
     }
+}
+
+/// Roots in sections of 10, each with a sticky root at the top of it that a stacking context holds: 20 and 300 high, in a scroller of 100.
+fn sectioned() -> Page {
+    let mut page = Page::standard();
+    page.spacer = false;
+    page.sections = Some(10);
+    page
+}
+
+/// [`after_wheels`] with the owner able to build the roots.
+fn after_wheels_built(cx: &mut TestAppContext, page: Page, patch: bool, wheels: &[f32]) -> (Vec<String>, crate::ScrollPatchCounters) {
+    let fixture = Fixture::open_with_builder(cx, page);
+    fixture.with_window(cx, |window| window.set_scroll_patch(patch));
+    let frames = wheels
+        .iter()
+        .map(|by| {
+            fixture.scroll(cx, 10., 12., *by);
+            fixture.with_window(cx, shown_reachable)
+        })
+        .collect();
+    (frames, fixture.counters(cx))
+}
+
+/// Down through the first sections, which push the header of the one before them out as they pass, and back up.
+fn through_sections() -> Vec<f32> {
+    let mut wheels = vec![15.; 60];
+    wheels.extend([-15.; 60]);
+    wheels.extend([7., 13., -9., 40., -25.]);
+    wheels
+}
+
+#[gpui::test]
+fn a_wheel_through_sections_with_sticky_roots_is_a_translate_at_every_step_and_the_frame_built_whole(cx: &mut TestAppContext) {
+    // Each header is stuck at the top of the scroller, pushed out by the end of its section as the next one comes, and put back when the
+    // wheel turns. The pointer is over the stuck header (the wheel is at (10, 12)), so the hit test is compared as well.
+    let wheels = through_sections();
+    let (translated, counters) = after_wheels_built(cx, sectioned(), true, &wheels);
+    let (built, off) = after_wheels_built(cx, sectioned(), false, &wheels);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert_eq!((counters.frames, counters.patched, counters.mispredicted), (wheels.len() as u64, wheels.len() as u64, 0), "{counters:?}");
+    for cause in [ScrollPatchCause::Layered, ScrollPatchCause::Unrooted, ScrollPatchCause::Unmovable, ScrollPatchCause::NoRun] {
+        assert_eq!(counters.held_cause(cause), 0, "{cause:?}: {counters:?}");
+    }
+    for decline in ScrollApplyDecline::ALL {
+        assert_eq!(counters.apply_declines(decline), 0, "{decline:?}: {counters:?}");
+    }
+    assert!(counters.runs_rebuilt >= wheels.len() as u64 / 2, "the stuck header is built where it is by the translate: {counters:?}");
+    assert_the_same(&translated, &built, &counters, "sticky roots in sections");
+}
+
+#[gpui::test]
+fn sticky_roots_built_by_translates_are_the_frames_built_whole_under_the_verifier(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, sectioned());
+    fixture.with_window(cx, |window| window.set_retention_verifier(Some(Rc::new(|_| String::new()))));
+    for by in through_sections() {
+        fixture.scroll(cx, 10., 12., by);
+    }
+    let counters = fixture.counters(cx);
+    fixture.with_window(cx, |window| {
+        assert_eq!(window.retention_mismatches(), &[] as &[String], "{counters:?}");
+        assert!(window.retained_counters().verified >= counters.patched, "every translate was checked");
+    });
+    assert!(counters.runs_rebuilt > 0 && counters.mispredicted == 0 && counters.patched > 0, "{counters:?}");
+}
+
+#[gpui::test]
+fn a_sticky_root_clear_of_the_clip_is_moved_with_the_content_and_not_built(cx: &mut TestAppContext) {
+    // Of the ten headers, the one at the top is at the clip and the ones after it are further than the clip and the wheel reach: they are
+    // moved as they are.
+    let fixture = Fixture::open_with_builder(cx, sectioned());
+    fixture.scroll(cx, 10., 12., 5.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.patched, counters.runs_rebuilt), (1, 1), "only the header at the clip is built: {counters:?}");
+}
+
+#[gpui::test]
+fn a_sticky_root_the_owner_cannot_build_holds_the_frame_where_it_may_be_stuck(cx: &mut TestAppContext) {
+    let fixture = Fixture::open(cx, sectioned());
+    fixture.scroll(cx, 10., 12., 5.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.eligible, counters.reasons(ScrollPatchReason::NotRelocatable)), (1, 0, 1), "{counters:?}");
+    assert_eq!(counters.held_cause(ScrollPatchCause::Unmovable), 1, "{counters:?}");
+    assert_eq!(counters.held_cause(ScrollPatchCause::Layered), 0, "a sticky root is no layer of the scroller: {counters:?}");
+}
+
+#[gpui::test]
+fn a_sticky_box_that_is_no_root_holds_the_frame_whatever_the_owner_can_build(cx: &mut TestAppContext) {
+    let mut page = Page::standard();
+    page.layer = Layer::Sticky;
+    let fixture = Fixture::open_with_builder(cx, page);
+    fixture.scroll(cx, 10., 12., 5.);
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.frames, counters.eligible), (1, 0), "{counters:?}");
+    assert_eq!(counters.held_cause(ScrollPatchCause::Layered), 1, "{counters:?}");
+}
+
+#[gpui::test]
+fn a_translate_that_builds_the_stuck_header_shifts_the_pixels_around_it(cx: &mut TestAppContext) {
+    use crate::window::DamageDraw;
+
+    // Roots that are culled are painted under the empty mask, which is not the clip the pixels are copied inside of: a page of roots that
+    // are not.
+    let mut page = sectioned();
+    page.culls = false;
+    let fixture = Fixture::open_with_builder(cx, page);
+    let draws = |fixture: &Fixture, cx: &mut TestAppContext| -> Vec<DamageDraw> {
+        fixture.with_window(cx, |window| window.platform_window.as_test().unwrap().damage_draws())
+    };
+    let present = |fixture: &Fixture, cx: &mut TestAppContext| fixture.with_window(cx, |window| window.present());
+    // The pointer is put where the wheel is first, which draws a frame of its own.
+    fixture.point_at(cx, 10., 12.);
+    for _ in 0..4 {
+        fixture.scroll(cx, 10., 12., 15.);
+    }
+    present(&fixture, cx);
+    fixture.scroll(cx, 10., 12., 15.);
+    present(&fixture, cx);
+    let draws = draws(&fixture, cx);
+    let [.., before, last] = draws.as_slice() else { panic!("two frames were presented") };
+    let counters = fixture.counters(cx);
+    assert_eq!((counters.patched, counters.shifted > 0), (5, true), "{counters:?}");
+    let damage = last.damage.as_ref().expect("the frame is drawn in part");
+    let shift = damage.shift.expect("the frame is a shift of the scroller's pixels");
+    let scale = fixture.with_window(cx, |window| window.scale_factor() as i32);
+    assert_eq!(shift.by.y.0, -15 * scale);
+    // The header is stuck at the top of the scroller: the copy leaves old pixels where it is, and they are drawn again.
+    let header = (0, 0, 80 * scale, HEAD as i32 * scale);
+    assert!(
+        damage.rects.iter().any(|rect| {
+            (rect.origin.x.0, rect.origin.y.0) <= (header.0, header.1)
+                && rect.origin.x.0 + rect.size.width.0 >= header.0 + header.2
+                && rect.origin.y.0 + rect.size.height.0 >= header.1 + header.3
+        }),
+        "the header is drawn over the copy: {damage:?}"
+    );
+    super::scroll_patch_tests::shift::assert_the_shift_explains_the_difference(before, last);
 }
 
 #[gpui::test]

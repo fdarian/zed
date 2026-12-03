@@ -392,6 +392,9 @@ pub(super) struct Surroundings {
     /// For each list of lifted elements open around the root, whether it is a stacking context.
     stacking_contexts: Vec<bool>,
     lifts_open: usize,
+    /// The rectangles a sticky box in the root is held to: a root that is prepainted again away from the box that holds it has to
+    /// find them where that box left them.
+    sticky: crate::sticky::Frames,
 }
 
 /// The recording of a root, with what a patch needs of it.
@@ -631,6 +634,7 @@ pub(super) struct SavedSurroundings {
     positioned_frames: Vec<PositionedFrame>,
     layout_scope: u64,
     pushed_image_cache: bool,
+    sticky: crate::sticky::Frames,
 }
 
 impl Window {
@@ -891,6 +895,7 @@ impl Window {
             hitbox_parent: Cell::new(self.hitbox_parent_stack.last().copied()),
             stacking_contexts: self.lift_lists.iter().map(Option::is_some).collect(),
             lifts_open: self.lifts_open,
+            sticky: crate::sticky::current(),
         })
     }
 
@@ -1577,6 +1582,7 @@ impl Window {
             positioned_frames: mem::replace(&mut self.positioned_frames, unit.positioned_frame.into_iter().collect()),
             layout_scope: mem::replace(&mut self.layout_scope, layout_scope),
             pushed_image_cache: unit.image_cache.is_some(),
+            sticky: crate::sticky::replace(unit.sticky),
         };
         self.rendered_entity_stack.push(unit.context.current_view);
         self.rem_size_override_stack.push(unit.context.rem_size);
@@ -1610,6 +1616,7 @@ impl Window {
         self.hitbox_parent_stack = saved.hitbox_parent_stack;
         self.positioned_frames = saved.positioned_frames;
         self.layout_scope = saved.layout_scope;
+        crate::sticky::replace(saved.sticky);
         self.sync_scene_hidden();
     }
 

@@ -107,6 +107,36 @@ pub(crate) fn frames(
     (scrolls.then_some(view), containing_block)
 }
 
+/// The two rectangles a sticky element is held to, as the box prepainting its children has them now: what a root that is prepainted
+/// again later, away from the box that holds it, is put back in.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct Frames {
+    view: Option<Bounds<Pixels>>,
+    containing_block: Option<Bounds<Pixels>>,
+}
+
+impl Frames {
+    /// The frames where the box that holds them has moved by `by` (its content moves with the scroller around it, the scrollport does not).
+    pub(crate) fn content_moved(self, by: Point<Pixels>) -> Self {
+        Self {
+            view: self.view,
+            containing_block: self.containing_block.map(|block| Bounds::new(block.origin + by, block.size)),
+        }
+    }
+}
+
+pub(crate) fn current() -> Frames {
+    Frames { view: SCROLLPORT.get(), containing_block: CONTAINING_BLOCK.get() }
+}
+
+/// Makes `frames` the ones sticky elements are held to, and returns the ones that were.
+pub(crate) fn replace(frames: Frames) -> Frames {
+    let outer = current();
+    SCROLLPORT.set(frames.view);
+    CONTAINING_BLOCK.set(frames.containing_block);
+    outer
+}
+
 /// Runs `f`, which prepaints a `Div`'s children, with the rectangles those children's sticky
 /// elements are held to: the div's sticky view rectangle, if it scrolls, and its content box.
 pub(crate) fn within<R>(

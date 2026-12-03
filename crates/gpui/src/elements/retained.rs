@@ -625,6 +625,9 @@ struct Recorded {
     relocation: Option<Relocation>,
     /// Whether the recording can be put elsewhere than where it was recorded.
     movable: bool,
+    /// The recording is held from being moved by a sticky box in it and by nothing else: a scroll that is told where the box ends up
+    /// can put it elsewhere ([`RetainedState::would_place`]).
+    sticky_only: bool,
     /// Why not, if it was already known when the recording began.
     unmovable_at_start: Option<NonRelocatable>,
     /// How far from the recording the last replay put the subtree.
@@ -772,7 +775,7 @@ impl Element for Retained {
             self.prepaint_in_scope(global_id, bounds, request_layout, window, cx)
         });
         window.layout_scope = outer_scope;
-        if let Some(hitboxes_start) = scroll_run {
+        if let Some(mark) = scroll_run {
             // Where a scroll puts the root is judged against the rounded corners of what holds it
             // from here, and a root of a `div` against the clip: see `ScrollRun::reach`.
             // A subtree built in a pass that retention is not allowed in (the second of a frame that is
@@ -788,7 +791,7 @@ impl Element for Retained {
                 .map(|root| window.painted_reach(root, bounds, self.reach_outset.or(self.cull_outset)));
             window.scroll_patch_end_root_prepaint(
                 global_id,
-                hitboxes_start,
+                mark,
                 matches!(result, RetainedPrepaint::Replayed),
                 self.on_replay.clone(),
                 reach.flatten(),
@@ -1799,6 +1802,7 @@ impl Retained {
                         paint: None,
                         relocation: None,
                         movable: false,
+                        sticky_only: false,
                         unmovable_at_start,
                         delta: Point::default(),
                         lift_base: None,
@@ -1946,6 +1950,7 @@ impl Recorded {
             blockers |= blocker_bit(NonRelocatable::Clip);
         }
         self.movable = regional && blockers == 0;
+        self.sticky_only = regional && blockers == blocker_bit(NonRelocatable::Sticky);
         if relocatable && !window.retained.reference {
             if let Some(reason) = first_blocker(blockers) {
                 window.retained.counters.count_non_relocatable(reason);

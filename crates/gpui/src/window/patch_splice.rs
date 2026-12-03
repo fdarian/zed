@@ -244,6 +244,13 @@ pub(super) struct EntryPoint {
     pub(super) dispatch_parent: Option<DispatchNodeId>,
 }
 
+/// Where a root that a stacking context holds was, and its hitboxes, for the root that is built again in its place.
+pub(super) struct LiftedAgain {
+    pub(super) at: EntryPoint,
+    anchor: Option<HitboxId>,
+    old: Vec<HitboxId>,
+}
+
 /// What the scratch frame left for a root that is spliced in, and where the root was.
 pub(super) struct Splice {
     /// Where the recording of the root was in the rendered frame.
@@ -269,6 +276,9 @@ pub(super) struct Splice {
     /// The hitboxes of the part are taken out of the frame by id, wherever a stacking context put them, and not by the
     /// range the recording says: the part is empty among the hitboxes.
     hitboxes_by_id: bool,
+    /// What the part holds is painted by a stacking context, which paints it after what is prepainted after it: where the recordings
+    /// around it paint is not told by where they prepaint.
+    paint_apart: bool,
     /// The hitboxes of roots that a stacking context holds and that come in: put next to the one of a root the frame has, by id,
     /// wherever it is when the splice is made (`hitboxes` is empty then: the part has none where it is prepainted).
     lifted_hitboxes: Option<LiftedHitboxes>,
@@ -515,6 +525,7 @@ impl Window {
             places: None,
             old_hitbox_ids: Vec::new(),
             hitboxes_by_id: false,
+            paint_apart: false,
             lifted_hitboxes: None,
             thumbs: Vec::new(),
             operations,
@@ -609,6 +620,7 @@ impl Window {
             places,
             old_hitbox_ids,
             hitboxes_by_id: false,
+            paint_apart: false,
             lifted_hitboxes: None,
             thumbs: Vec::new(),
             operations: Vec::new(),
@@ -676,6 +688,7 @@ impl Window {
             None,
         );
         splice.hitboxes_by_id = by_id.is_some();
+        splice.paint_apart = by_id.is_some();
         Some(splice)
     }
 
@@ -691,6 +704,24 @@ impl Window {
             dispatch_parent: removal.nodes_parent,
         };
         Some((removal, at))
+    }
+
+    /// [`Self::plan_root_replacement`] for a root that a stacking context holds (`by_id` has the places of the hitboxes of the frame):
+    /// the root is built again in the place of the one the frame has, where the context paints it. The hitboxes of the old root are
+    /// taken out by the splice that puts the new ones beside the first of them (`LiftedHitboxes`), which the removal leaves: a root
+    /// that is replaced has no neighbor that is sure to stay to put them beside. `None` if the root has a hitbox and the frame does
+    /// not hold what it recorded where it recorded it.
+    pub(super) fn plan_lifted_root_replacement(
+        &self,
+        part: &RowPart,
+        by_id: &FxHashMap<HitboxId, usize>,
+        runs: RunEdit,
+    ) -> Option<(Splice, LiftedAgain)> {
+        let mut removal = self.plan_root_removal(part, Some(by_id), runs, true)?;
+        let at = self.plan_root_entry(part, by_id, false)?;
+        removal.hitboxes_by_id = false;
+        let old = mem::take(&mut removal.old_hitbox_ids);
+        Some((removal, LiftedAgain { at, anchor: old.first().copied(), old }))
     }
 
     /// Where roots that come in beside the root `part` is the recording of are put, when a stacking context holds it (`by_id`
@@ -772,6 +803,31 @@ impl Window {
     ) -> Option<Splice> {
         let mut splice = self.plan_insertion((&at.prepaint, &at.paint), at.dispatch_parent, prepaint, paint, operations, runs, None)?;
         splice.lifted_hitboxes = Some(LiftedHitboxes { anchor: anchor.0, after: anchor.1, hitboxes: mem::take(&mut splice.hitboxes) });
+        splice.paint_apart = true;
+        Some(splice)
+    }
+
+    /// The splice that puts the root built again in the place [`Self::plan_lifted_root_replacement`] said: its hitboxes go before the
+    /// first of the old root's, which are then taken out.
+    pub(super) fn plan_lifted_reinsertion(
+        &mut self,
+        again: LiftedAgain,
+        prepaint: Range<&PrepaintStateIndex>,
+        paint: Range<&PaintIndex>,
+        operations: Vec<PaintOperation>,
+        runs: RunEdit,
+    ) -> Option<Splice> {
+        let mut splice = self.plan_insertion((&again.at.prepaint, &again.at.paint), again.at.dispatch_parent, prepaint, paint, operations, runs, None)?;
+        let hitboxes = mem::take(&mut splice.hitboxes);
+        splice.paint_apart = true;
+        if let Some(anchor) = again.anchor {
+            splice.lifted_hitboxes = Some(LiftedHitboxes { anchor, after: false, hitboxes });
+            splice.hitboxes_by_id = true;
+            splice.old_hitbox_ids = again.old;
+        } else if !hitboxes.is_empty() {
+            // It has hitboxes where the root it replaces had none, and nothing says where the context puts them.
+            return None;
+        }
         Some(splice)
     }
 
@@ -798,7 +854,24 @@ impl Window {
         // The element states the paint accessed follow all the ones the prepaint did, so that a splice that
         // changed how many the prepaint did has moved where the paint states of the splices after it are.
         let mut lead = 0isize;
+        // What the splices made so far changed in the vectors the paint writes. A part that a stacking context paints is painted after
+        // every part in the flow, though it is prepainted before some of them: the parts in the flow that were made before it (they come
+        // later in the order the splices are made in) moved where it is painted.
+        let mut flow_painted = [0isize; FIELDS];
+        let lifted = self.rendered_frame.scroll.runs_lifted();
         for mut splice in splices {
+            if splice.paint_apart {
+                let moved = |at: [usize; FIELDS]| std::array::from_fn(|field| (at[field] as isize + flow_painted[field]) as usize);
+                splice.paint.start = splice.paint.start.with_positions(moved(splice.paint.start.positions()));
+                splice.paint.end = splice.paint.end.with_positions(moved(splice.paint.end.positions()));
+                if let Some(edit) = &mut splice.runs {
+                    edit.move_painted_ops(flow_painted[OPERATIONS]);
+                }
+            } else {
+                for (total, delta) in flow_painted.iter_mut().zip(splice.side_cuts().1.delta) {
+                    *total += delta;
+                }
+            }
             let held = splice.paint.start.input_handlers_index..splice.paint.end.input_handlers_index;
             input_handlers |= !held.is_empty() || !splice.input_handlers.is_empty();
             let moved = |index: &mut usize| *index = (*index as isize + lead) as usize;
@@ -811,7 +884,7 @@ impl Window {
             }
             lead += splice.prepaint_states.len() as isize
                 - (splice.prepaint.end.accessed_element_states_index - splice.prepaint.start.accessed_element_states_index) as isize;
-            self.splice_one(splice, rebuild_scene);
+            self.splice_one(splice, rebuild_scene, (&lifted.0, &lifted.1));
         }
         if input_handlers {
             self.register_input_handler();
@@ -833,15 +906,21 @@ impl Window {
         }
     }
 
-    fn splice_one(&mut self, mut splice: Splice, rebuild_scene: bool) {
+    fn splice_one(
+        &mut self,
+        mut splice: Splice,
+        rebuild_scene: bool,
+        (lifted, flow): (&FxHashSet<GlobalElementId>, &FxHashSet<GlobalElementId>),
+    ) {
         let serial = self.rendered_serial();
         let (pre_cut, paint_cut) = splice.side_cuts();
+        let paint_apart = splice.paint_apart;
         let first = splice.prepaint.start.retained_recordings_index;
         let own = splice.holds_root.then_some(splice.prepaint.end.retained_recordings_index);
         // The recordings of the part: with a root, those inside it and its own after them; without, those
         // made in the part.
         let inside = first..own.map_or(splice.prepaint.end.retained_recordings_index, |own| own + 1);
-        let dropped = self.move_recordings(&pre_cut, &paint_cut, &inside, own, splice.keeps_recording, splice.keeps_states, serial);
+        let dropped = self.move_recordings(&pre_cut, &paint_cut, &inside, own, splice.keeps_recording, splice.keeps_states, paint_apart, (lifted, flow), serial);
         for origin in dropped {
             origin.drop_placement();
         }
@@ -852,7 +931,8 @@ impl Window {
                 place => {
                     pre_cut.shift_range(prepaint, place);
                     if let Some(paint) = paint {
-                        paint_cut.shift_range(paint, place);
+                        let paint_place = if paint_apart { paint_cut.place(&paint.start.positions(), &paint.end.positions()) } else { place };
+                        paint_cut.shift_range(paint, paint_place);
                     }
                     true
                 }
@@ -888,6 +968,7 @@ impl Window {
                 pre_cut.delta[HITBOXES],
                 paint_cut.delta[OPERATIONS],
                 (&hitboxes_part, &operations_part),
+                paint_apart,
             ),
             None => self.rendered_frame.scroll.remap_runs(&mut |hitboxes, operations| {
                 // A run is told apart from the root by whichever of its two places the root has
@@ -1039,6 +1120,8 @@ impl Window {
         own: Option<usize>,
         keeps_own: bool,
         keeps_states: bool,
+        paint_apart: bool,
+        (lifted, flow): (&FxHashSet<GlobalElementId>, &FxHashSet<GlobalElementId>),
         serial: u64,
     ) -> Vec<Rc<Origin>> {
         let mut dropped = Vec::new();
@@ -1057,10 +1140,11 @@ impl Window {
                 continue;
             }
             let mut origins = vec![origin.clone()];
-            if let Some(lifted) = self.peek_element_state(&key.0, |state: &RetainedState| state.lifted_origins()) {
-                origins.extend(lifted);
+            if let Some(cells) = self.peek_element_state(&key.0, |state: &RetainedState| state.lifted_origins()) {
+                origins.extend(cells);
             }
-            for origin in origins {
+            let held = (lifted.contains(&key.0), flow.contains(&key.0));
+            for (nth, origin) in origins.into_iter().enumerate() {
                 if !seen.insert(Rc::as_ptr(&origin)) {
                     continue;
                 }
@@ -1076,7 +1160,13 @@ impl Window {
                 });
                 // Its paint is where its prepaint is, next to the root.
                 let at_paint = origin.paint_in(serial).map(|at| {
-                    let is_after = after.unwrap_or_else(|| paint.is_after(&at.positions()));
+                    // A root that a stacking context holds is painted after the roots around it, which it is prepainted among: where it
+                    // paints is told by the place it is painted in, and what is in the flow is before a part that such a root is.
+                    let is_after = match (nth == 0, held, paint_apart) {
+                        (true, (true, _), false) => at.positions()[OPERATIONS] >= paint.end[OPERATIONS],
+                        (true, (_, true), true) => false,
+                        _ => after.unwrap_or_else(|| paint.is_after(&at.positions())),
+                    };
                     at.with_positions(paint.shift(&at.positions(), is_after))
                 });
                 moves.push((origin, at_prepaint, at_paint));

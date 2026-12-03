@@ -72,6 +72,13 @@ impl RetainedState {
             && self.scroll_source().is_some()
     }
 
+    /// Whether a sticky box in the recording is the only thing that holds it from being moved, and it holds what a translate puts. Where
+    /// such a box is stuck is not a distance from the recording, so a scroll puts the root elsewhere only where it knows that the box
+    /// does not change its place by more than the scroll moves it, and builds it where the box may have.
+    pub(crate) fn is_sticky(&self) -> bool {
+        self.recorded.as_ref().is_some_and(|recorded| recorded.sticky_only && recorded.relocation.is_some()) && self.scroll_source().is_some()
+    }
+
     /// Where the recording of the root is in the rendered frame, and what it recorded there, if the root
     /// was placed in it.
     pub(crate) fn frame_part(&self, window: &Window) -> Option<RowPart> {
@@ -122,15 +129,19 @@ impl RetainedState {
     /// around it. `exact_clips` is whether the surroundings are cut by an exact clip, and `reach`
     /// where the root would paint there (see [`Window::painted_reach`]), which a rounded `ambient`
     /// needs known.
+    ///
+    /// A recording that a sticky box in it alone holds from being moved is put if `sticky_decided` says the translate found where
+    /// the box ends up (see [`Self::is_sticky`]).
     pub(crate) fn would_place(
         &self,
         delta: Point<Pixels>,
         ambient: &ContentMask<Pixels>,
         exact_clips: bool,
         reach: Option<Bounds<Pixels>>,
+        sticky_decided: bool,
     ) -> Result<(), ScrollMiss> {
         let recorded = self.recorded.as_ref().ok_or(ScrollMiss::Unrecorded)?;
-        if !recorded.movable {
+        if !(recorded.movable || (sticky_decided && recorded.sticky_only)) {
             return Err(ScrollMiss::Unmovable);
         }
         if exact_clips || !recorded.key.relocates_by(delta) {

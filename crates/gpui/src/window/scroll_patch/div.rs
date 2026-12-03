@@ -313,6 +313,13 @@ impl ScrollFrame {
 }
 
 impl Window {
+    /// How many sticky boxes were placed since the window was made that no root of a scroller placed: a scroller that places one among
+    /// its children has them where its stuck offset is, which no translate says. A root that places one holds what it needs for a
+    /// translate to say where it ends up ([`ScrollMiss::Unmovable`]).
+    fn stickies_outside_roots(&self) -> u32 {
+        self.retained.sticky.get().wrapping_sub(self.retained.sticky_in_roots.get())
+    }
+
     /// A scroller that is a `div` begins to prepaint its children. `None` when the frame being built does not note it: its
     /// scroll patch is off, it only lays out, it is in a subtree that is recorded or culled.
     pub(crate) fn scroll_patch_begin_div(&mut self, id: ScrollerId) -> Option<DivMark> {
@@ -321,7 +328,7 @@ impl Window {
         }
         let mark = DivMark {
             hitboxes: self.next_frame.hitboxes.len(),
-            stickies: self.retained.sticky.get(),
+            stickies: self.stickies_outside_roots(),
             escapes: self.escapes_prepainted(),
         };
         let frame = &mut self.next_frame.scroll;
@@ -344,7 +351,7 @@ impl Window {
 
     pub(crate) fn scroll_patch_end_div(&mut self, mark: DivMark, div: DivScroll) {
         let clip = self.content_mask();
-        let (stickies, escapes) = (self.retained.sticky.get(), self.escapes_prepainted());
+        let (stickies, escapes) = (self.stickies_outside_roots(), self.escapes_prepainted());
         let (viewport, scale_factor, mouse) = (self.viewport_size, self.scale_factor, self.mouse_position);
         let (element_offset, phase) = (self.element_offset(), self.element_origin_phase());
         let flow = mark.hitboxes..self.next_frame.hitboxes.len();
@@ -476,6 +483,15 @@ impl Window {
         }
         if root {
             self.next_frame.scroll.note_lifted_runs(ticket.runs_start, z);
+            // A root that a stacking context holds is built again inside the lift it was prepainted in, which the context paints.
+            if self.scroll_patch_keeps_run_places() && self.next_frame.scroll.runs.len() == ticket.runs_start + 1 {
+                let run = self.next_frame.scroll.runs[ticket.runs_start].id.clone();
+                if let Some(around) = self.capture_row_surroundings() {
+                    if let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) {
+                        open.places.insert(run, RunPlace { prepaint: around.clone(), paint: Some(around), reaches: None });
+                    }
+                }
+            }
             return;
         }
         let Some(open) = self.next_frame.scroll.open.last_mut().filter(|open| open.div) else {
@@ -723,22 +739,40 @@ impl Window {
         // A culled root that comes into reach is built where it is, if the owner knows how to build it; any other child that does holds the frame.
         let mut rebuilding = Vec::new();
         for culled in div.culled.iter().filter(|culled| !culled.reaches.stays_apart(shift)) {
-            match culled.run.as_ref().filter(|run| self.run_is_buildable(div, run, cx)) {
+            match culled.run.as_ref().filter(|run| self.run_is_buildable(div, run, false, cx)) {
                 Some(run) => rebuilding.push(run.clone()),
                 None => held.cause(ScrollPatchCause::Entered),
             }
         }
 
+        // A root with a sticky box in it is where the box is stuck, which is not a distance from its recording: it is put as the content moves
+        // where the box is clear of the clip before the scroll, after it and between (the box is where the content has it there, since
+        // it is held where the content is when it is not at the clip), and built where it is where it may be at the clip.
+        let mut sticky_roots: Vec<(&GlobalElementId, bool)> = Vec::new();
+        let mut stuck: Vec<GlobalElementId> = Vec::new();
+        for (_, run) in self.div_runs(div.id).filter(|(_, run)| !leaving.contains(&run.id) && !rebuilding.contains(&run.id)) {
+            if !self.peek_element_state(&run.id, |state: &RetainedState| state.is_sticky()).unwrap_or(false) {
+                continue;
+            }
+            let clear = self.sticky_run_stays_clear(run, shift);
+            if !clear && self.run_is_buildable(div, &run.id, true, cx) {
+                stuck.push(run.id.clone());
+            } else {
+                sticky_roots.push((&run.id, clear));
+            }
+        }
+        rebuilding.extend(stuck);
         let mut apart = 0;
         let mut places: Vec<(&ScrollRun, Point<Pixels>, Result<(), ScrollMiss>)> = self
             .div_runs(div.id)
             .filter(|(_, run)| !leaving.contains(&run.id) && !rebuilding.contains(&run.id))
             .map(|(_, run)| {
                 let total = run.delta + shift;
+                let sticky_decided = sticky_roots.iter().any(|(id, clear)| **id == run.id && *clear);
                 let place = self
                     .peek_element_state(&run.id, |state: &RetainedState| {
                         let reach = run.reach.map(|reach| Bounds::new(reach.origin + shift, reach.size));
-                        state.would_place(total, &run.ambient, run.exact_clips, reach)
+                        state.would_place(total, &run.ambient, run.exact_clips, reach, sticky_decided)
                     })
                     .unwrap_or(Err(ScrollMiss::Unrecorded));
                 let place = match place {
@@ -765,7 +799,8 @@ impl Window {
                 apart += 1;
                 return true;
             }
-            let builds = !div.culled.iter().any(|culled| culled.run.as_ref() == Some(&run.id)) && self.run_is_buildable(div, &run.id, cx);
+            let sticky = sticky_roots.iter().any(|(id, _)| **id == run.id);
+            let builds = !div.culled.iter().any(|culled| culled.run.as_ref() == Some(&run.id)) && self.run_is_buildable(div, &run.id, sticky, cx);
             if builds {
                 uncovered.push(run.id.clone());
             }
@@ -865,11 +900,23 @@ impl Window {
     }
 
     /// Whether the root `run` of the scroller `div` can be built where it is: the owner knows it, the scroller kept the surroundings it
-    /// is built in, and it is not lifted into a stacking context.
-    fn run_is_buildable(&self, div: &DivFrame, run: &GlobalElementId, cx: &App) -> bool {
+    /// is built in, and it is not lifted into a stacking context unless `lifted` says that one may be (the sticky box of a scroller is).
+    fn run_is_buildable(&self, div: &DivFrame, run: &GlobalElementId, lifted: bool, cx: &App) -> bool {
         self.scroll_patch.builder.as_ref().is_some_and(|builder| run.last().is_some_and(|name| builder.knows(name, cx)))
             && div.run_surroundings(run).is_some()
-            && self.div_runs(div.id).any(|(_, held)| held.id == *run && !held.lifted)
+            && self.div_runs(div.id).any(|(_, held)| held.id == *run && (lifted || !held.lifted))
+    }
+
+    /// Whether the root `run`, which has a sticky box in it, paints clear of the clip where it does and where the content moved by `shift`
+    /// would put it, and in between: the places the box can be at when it is not stuck at the clip. Not when the recording does not say
+    /// where it paints.
+    fn sticky_run_stays_clear(&self, run: &ScrollRun, shift: Point<Pixels>) -> bool {
+        let Some(source) = self.peek_element_state(&run.id, |state: &RetainedState| state.scroll_source()).flatten() else {
+            return false;
+        };
+        let clip = self.replay_clip(&run.paint_mask);
+        let (before, after) = (run.delta.scale(self.scale_factor), (run.delta + shift).scale(self.scale_factor));
+        run.is_clipped_away_between(&source, before, after, &clip)
     }
 
     /// Whether a root of a `div` that the region of its recording does not cover at `total` may be put there all the
@@ -953,7 +1000,7 @@ impl Window {
                 continue;
             }
             if prediction.rebuilding.contains(&run.id) {
-                let (removal, again) = self.plan_run_again(div, prediction, index, run)?;
+                let (removal, again) = self.plan_run_again(div, prediction, index, run, &places)?;
                 membership.removals.push(removal);
                 membership.rebuilding.push(again);
                 membership.runs_rebuilt += 1;
