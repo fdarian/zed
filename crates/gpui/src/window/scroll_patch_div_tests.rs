@@ -134,6 +134,19 @@ struct Page {
     head_top: f32,
     /// The scroller is in a box of 40 that clips it and is placed 50 above it, so that the top of its scrollport is outside the clip.
     clipped_above: bool,
+    /// The sticky roots hold three boxes of fixed sizes besides the box that sticks, as many of which paint as the offset of the scroller
+    /// decides while the root is stuck: a root built again by a translate has other operations than the one it replaces, and the same layout.
+    wobble: bool,
+    /// The sticky root of each section is ordered by a `z-index` of 3 (even sections) or 1 (odd).
+    head_z: bool,
+    /// The `top` of the sticky root of the second section, if it is not the one of the others: one that is held below the clip is stuck
+    /// whatever the offset, as the one of the first section is while the first section lasts.
+    second_head_top: Option<f32>,
+    /// The one of `footer` and `badge` that the pointer is over, which is built as the hover paints it.
+    hot_sibling: Rc<Cell<Option<&'static str>>>,
+    /// Two patchable roots after the scroller, in the window's stacking context: `footer`, in the flow, which paints before the roots that
+    /// the context lifts though it is prepainted after them, and `badge`, lifted with a `z-index` of 2.
+    siblings: bool,
 }
 
 const UNIT: &str = "unit";
@@ -300,7 +313,13 @@ impl Render for Page {
             let build = unit.clone();
             retained(UNIT, 1_000 + unit.version.get(), move |_, _| build.element()).patchable_relayout()
         });
-        div().size_full().stacking_context().children(before).children(unit).child(content).into_any_element()
+        let siblings = self.siblings.then(|| {
+            let (footer_hot, badge_hot) = (self.hot_sibling.get() == Some("footer"), self.hot_sibling.get() == Some("badge"));
+            let footer = retained("footer", 7 + 100 * u64::from(footer_hot), move |_, _| footer_element(footer_hot)).patchable();
+            let badge = retained("badge", 8 + 100 * u64::from(badge_hot), move |_, _| badge_element(badge_hot)).patchable().lift_z(2);
+            [footer.into_any_element(), badge.into_any_element()]
+        });
+        div().size_full().stacking_context().children(before).children(unit).child(content).children(siblings.into_iter().flatten()).into_any_element()
     }
 }
 
@@ -350,18 +369,37 @@ impl Page {
 
     /// The sticky root at the top of the section `section`.
     fn head(&self, section: usize) -> crate::AnyElement {
-        let (hitboxes, top) = (self.hitboxes, self.head_top);
+        let top = self.second_head_top.filter(|_| section == 1).unwrap_or(self.head_top);
+        let hitboxes = self.hitboxes;
+        // Only a root that is stuck changes with the offset: what is moved is what the frame built whole has as well.
+        let scrolled = f32::from(-self.handle.offset().y);
+        let stuck = match (self.second_head_top, section) {
+            // Stuck, then pushed out by the end of its section (from 220 on: the same distance from the content).
+            (Some(_), 1) => 0. ..220.,
+            (_, section) => (section as f32 * 320.)..(section as f32 * 320. + 320. + HEAD),
+        };
+        let extra = if self.wobble && stuck.contains(&scrolled) { (scrolled / 15.) as usize % 3 } else { 0 };
+        let z = match (self.head_z, section % 2) {
+            (false, _) => 0,
+            (true, 0) => 3,
+            (true, _) => 1,
+        };
         let mut head = retained(("head", section), self.renders.get(), move |_, _| {
             let mut head = div().id(("head", section)).w(px(80.)).h(px(HEAD)).bg(crate::hsla(0.6, 0.5, 0.3, 1.));
             head.style().position = Some(Position::Sticky);
             head.style().inset.top = Some(px(top).into());
             let head = if hitboxes { head.always_hitbox() } else { head };
-            head.into_any_element()
+            // Three boxes of one size that paint when `extra` says: the same layout, other operations.
+            let head = head.children((0..3).map(|ix| {
+                let part = div().id(("extra", ix)).w(px(4. + ix as f32)).h(px(2.));
+                if ix < extra { part.bg(crate::red()) } else { part }
+            }));
+            if z == 0 { head } else { head.z_index(z) }.into_any_element()
         });
         if let Some(overscan) = self.overscan {
             head = head.relocatable(px(overscan));
         }
-        head.lift_z(0).into_any_element()
+        head.lift_z(z).into_any_element()
     }
 
     /// The box of 1 px after the root `ix`.
@@ -434,6 +472,16 @@ impl Page {
         }
         row.into_any_element()
     }
+}
+
+/// The root after the scroller that is in the flow, as the hover over it paints it.
+fn footer_element(hot: bool) -> crate::AnyElement {
+    div().id("footer").w(px(50.)).h(px(10.)).bg(if hot { crate::red() } else { crate::blue() }).into_any_element()
+}
+
+/// The root after the scroller that a stacking context lifts, as the hover over it paints it.
+fn badge_element(hot: bool) -> crate::AnyElement {
+    div().id("badge").absolute().top(px(0.)).left(px(70.)).w(px(10.)).h(px(10.)).z_index(2).bg(if hot { crate::red() } else { crate::green() }).into_any_element()
 }
 
 /// The owner's builder of the roots of a page, which can be made to not know a root or to fail to build one it knows.
@@ -617,6 +665,11 @@ impl Page {
             above: 0.,
             head_top: 0.,
             clipped_above: false,
+            wobble: false,
+            head_z: false,
+            siblings: false,
+            hot_sibling: Rc::default(),
+            second_head_top: None,
         }
     }
 }
@@ -1618,6 +1671,184 @@ fn a_sticky_root_stuck_at_a_scrollport_wider_than_the_clip_is_built_where_it_is_
     assert_eq!(off.frames, 0, "{off:?}");
     assert!(counters.patched >= wheels.len() as u64 / 2 && counters.mispredicted == 0, "{counters:?}");
     assert_the_heads_are_the_same(&translated, &built, &counters, "a scroller cut by a clip around it");
+}
+
+/// What the frame shown has at the place the recording of each root outside the scroller says its paint begins at: what a patch that
+/// comes after a translate splices by. The places themselves are not the frame built whole's (a root that is clipped away keeps its
+/// operations in the frame a translate leaves), but what is at them is.
+fn recording_places(window: &mut Window) -> String {
+    use super::patch_splice::Positions as _;
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
+    let frame = &window.rendered_frame;
+    for (key, origin) in &frame.retained_recordings {
+        let Some(ElementId::Name(name)) = key.0.last() else { continue };
+        let at = origin.paint_now().0.positions()[0];
+        let end = (at + 1).min(frame.scene.paint_operations.len());
+        writeln!(out, "{name}: {:?}", frame.scene.paint_operations.get(at..end)).ok();
+    }
+    out
+}
+
+/// The frame shown, the boxes of the sticky roots and where the recordings are after each of `wheels`, with the translate on or off.
+fn places_after_wheels(cx: &mut TestAppContext, page: Page, patch: bool, wheels: &[f32]) -> (Vec<(String, String)>, crate::ScrollPatchCounters) {
+    let fixture = Fixture::open_with_builder(cx, page);
+    fixture.with_window(cx, |window| window.set_scroll_patch(patch));
+    let frames = wheels
+        .iter()
+        .map(|by| {
+            fixture.scroll(cx, 10., 12., *by);
+            (fixture.with_window(cx, shown_reachable), fixture.with_window(cx, recording_places))
+        })
+        .collect();
+    (frames, fixture.counters(cx))
+}
+
+fn assert_the_recordings_are_where_the_frame_built_whole_has_them(translated: &[(String, String)], built: &[(String, String)], counters: &crate::ScrollPatchCounters, what: &str) {
+    for (frame, (translated, built)) in translated.iter().zip(built).enumerate() {
+        assert!(translated.0 == built.0, "frame {frame}, {what}, {counters:?}\n{}", super::retained::first_difference(&translated.0, &built.0));
+        let apart: Vec<_> = translated.1.lines().zip(built.1.lines()).filter(|(translated, built)| translated != built).map(|(translated, built)| format!("{translated}\n  built: {built}")).collect();
+        assert!(translated.1 == built.1, "frame {frame}, {what}: the recordings, {counters:?}\n{}", apart.join("\n"));
+    }
+}
+
+#[gpui::test]
+fn the_recordings_after_translates_that_build_sticky_roots_beside_roots_that_come_in_are_where_the_frame_built_whole_has_them(cx: &mut TestAppContext) {
+    // A culled root of the flow comes into reach every other wheel, in the tick that builds the stuck sticky root with other operations
+    // than it had, and two roots of the window come after the scroller. What every recording says of where it is, is what a patch after
+    // the translate splices by.
+    let page = || {
+        let mut page = sectioned();
+        page.wobble = true;
+        page.siblings = true;
+        page
+    };
+    let wheels = through_sections();
+    let (translated, counters) = places_after_wheels(cx, page(), true, &wheels);
+    let (built, off) = places_after_wheels(cx, page(), false, &wheels);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert!(counters.runs_rebuilt > 30 && counters.patched > 100, "{counters:?}");
+    assert_the_recordings_are_where_the_frame_built_whole_has_them(&translated, &built, &counters, "sticky roots with other operations beside roots that come in");
+}
+
+#[gpui::test]
+fn the_recordings_after_translates_that_build_two_sticky_roots_of_other_z_indices_are_where_the_frame_built_whole_has_them(cx: &mut TestAppContext) {
+    // The sticky roots of the first two sections are both built in the ticks that cross the end of the first, the one that is pushed out
+    // ordered after the one that comes, so the translate puts the one painted after (z-index 3, the earlier root) from a frame that the
+    // other (z-index 1) has already changed the count of operations before it in.
+    let page = || {
+        let mut page = sectioned();
+        page.wobble = true;
+        page.head_z = true;
+        page.siblings = true;
+        page
+    };
+    let wheels = through_sections();
+    let (translated, counters) = places_after_wheels(cx, page(), true, &wheels);
+    let (built, off) = places_after_wheels(cx, page(), false, &wheels);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert!(counters.runs_rebuilt > 30 && counters.patched > 100, "{counters:?}");
+    assert_the_recordings_are_where_the_frame_built_whole_has_them(&translated, &built, &counters, "two sticky roots of other z-indices");
+}
+
+#[gpui::test]
+fn the_recordings_after_translates_that_build_two_sticky_roots_stuck_together_are_where_the_frame_built_whole_has_them(cx: &mut TestAppContext) {
+    // The sticky root of the second section is stuck 400 from the top, below the clip, whatever the offset, so while the first is stuck
+    // (as far as the first section goes) both are built by every wheel, with other operations than they had. The root that is painted
+    // first (z-index 1) comes last in the tree, so the translate puts it before the root painted after it (z-index 3), which a count of
+    // operations the second changed would put wrong.
+    let page = || {
+        let mut page = sectioned();
+        page.second_head_top = Some(400.);
+        page.wobble = true;
+        page.head_z = true;
+        page.siblings = true;
+        page
+    };
+    let wheels = through_sections();
+    let (translated, counters) = places_after_wheels(cx, page(), true, &wheels);
+    let (built, off) = places_after_wheels(cx, page(), false, &wheels);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert!(counters.runs_rebuilt >= 28 && counters.patched > 100, "{counters:?}");
+    assert_the_recordings_are_where_the_frame_built_whole_has_them(&translated, &built, &counters, "two sticky roots stuck together");
+}
+
+/// A page with the roots after the scroller, in a window that translates and another that builds every frame whole, to hover the roots of
+/// the first after the wheels and compare each with the control built with the hover.
+fn hover_the_siblings_after_wheels(cx: &mut TestAppContext, page: impl Fn() -> Page, verify: bool) {
+    let translated = Fixture::open_with_builder(cx, page());
+    let control = Fixture::open_with_builder(cx, page());
+    control.with_window(cx, |window| window.set_scroll_patch(false));
+    let hover = Rc::new(Cell::new(None::<(&'static str, bool)>));
+    let patcher = hover.clone();
+    translated.with_window(cx, |window| {
+        if verify {
+            window.set_retention_verifier(Some(Rc::new(|_| String::new())));
+        }
+        window.set_frame_patcher(Some(Rc::new(move |window: &mut Window, cx: &mut App| {
+            let Some((name, hot)) = patcher.get() else { return false };
+            let element = if name == "footer" { footer_element(hot) } else { badge_element(hot) };
+            window.repaint_in_place(vec![(ElementId::from(name), element)], cx, |_, _| true).is_ok()
+        })));
+    });
+    let mut patched = 0;
+    for (step, by) in through_sections().into_iter().enumerate() {
+        translated.scroll(cx, 10., 12., by);
+        control.scroll(cx, 10., 12., by);
+        if step % 5 != 4 {
+            continue;
+        }
+        for name in ["footer", "badge"] {
+            for hot in [true, false] {
+                let before = translated.with_window(cx, |window| window.patch_counters().patched_frames);
+                hover.set(Some((name, hot)));
+                translated.page.hot_sibling.set(hot.then_some(name));
+                cx.update_window(translated.window, |_, window, cx| {
+                    window.request_tick();
+                    window.draw(cx).clear(cx);
+                })
+                .unwrap();
+                patched += translated.with_window(cx, |window| window.patch_counters().patched_frames) - before;
+                control.page.hot_sibling.set(hot.then_some(name));
+                control.with_window(cx, |window| window.refresh());
+                control.draw(cx);
+                let (drawn, expected) = (translated.with_window(cx, shown_reachable), control.with_window(cx, shown_reachable));
+                assert!(
+                    drawn == expected,
+                    "step {step}, {name} {}\n{}",
+                    if hot { "hovered" } else { "left" },
+                    super::retained::first_difference(&drawn, &expected)
+                );
+            }
+        }
+    }
+    hover.set(None);
+    let counters = translated.counters(cx);
+    assert!(patched >= 20, "the roots were patched and not only built whole: {patched}, {counters:?}");
+    if verify {
+        translated.with_window(cx, |window| assert_eq!(window.retention_mismatches(), &[] as &[String], "{counters:?}"));
+    }
+}
+
+fn siblings_beside_sticky_roots_that_change() -> Page {
+    let mut page = sectioned();
+    page.wobble = true;
+    page.head_z = true;
+    page.siblings = true;
+    page
+}
+
+#[gpui::test]
+fn the_roots_after_the_scroller_are_hovered_as_the_frame_built_whole_is_after_translates_that_build_sticky_roots(cx: &mut TestAppContext) {
+    // The patch of a root splices the frame by where its recording says it paints: a translate that builds a sticky root with other
+    // operations, or puts a root of the flow in, leaves it where the frame has it.
+    hover_the_siblings_after_wheels(cx, siblings_beside_sticky_roots_that_change, false);
+}
+
+#[gpui::test]
+fn the_roots_after_the_scroller_are_hovered_as_the_frame_built_whole_is_after_translates_under_the_verifier(cx: &mut TestAppContext) {
+    hover_the_siblings_after_wheels(cx, siblings_beside_sticky_roots_that_change, true);
 }
 
 #[gpui::test]

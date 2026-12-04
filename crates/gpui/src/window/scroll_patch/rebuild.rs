@@ -51,7 +51,7 @@ impl Window {
         let (removal, standing) = if run.lifted {
             let z = run.lift_z.ok_or(ScrollApplyDecline::Row)?;
             let (removal, again) = self
-                .plan_lifted_root_replacement(&part, hitbox_places.get_or_init(|| self.hitbox_places()), edit)
+                .plan_lifted_root_replacement(&part, hitbox_places.get_or_init(|| self.hitbox_places()), edit, z)
                 .ok_or(ScrollApplyDecline::Splice)?;
             (removal, Standing::Lifted { again, z })
         } else {

@@ -2638,7 +2638,7 @@ impl Window {
         let operations = mem::take(&mut self.next_frame.scene.paint_operations);
         let edit = RunEdit { from: group.runs_from, removed: 0, added: runs, by_position: true };
         let splice = self
-            .plan_lifted_insertion(&group.at, group.anchor, &prepaint_start..&prepaint_end, &paint_start..&paint_end, operations, edit)
+            .plan_lifted_insertion(&group.at, group.anchor, &prepaint_start..&prepaint_end, &paint_start..&paint_end, operations, edit, group.lift_z)
             .ok_or(ScrollApplyDecline::Splice)?;
         // The roots that a patch repaints hang off the node their parent's own node is, as the roots of the frame built whole do.
         Ok(RowsBuilt {

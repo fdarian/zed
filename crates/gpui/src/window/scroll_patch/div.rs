@@ -992,7 +992,9 @@ impl Window {
                     .flatten()
                     .ok_or(ScrollApplyDecline::Row)?;
                 let edit = RunEdit { from: index, removed: 1, added: Vec::new(), by_position: true };
-                let removal = self.plan_root_removal(&part, run.lifted.then(|| places.get_or_init(|| self.hitbox_places())), edit, false).ok_or(ScrollApplyDecline::Splice)?;
+                let removal = self
+                    .plan_root_removal(&part, run.lifted.then(|| places.get_or_init(|| self.hitbox_places())), edit, false, run.lifted.then_some(run.lift_z).flatten())
+                    .ok_or(ScrollApplyDecline::Splice)?;
                 membership.removals.push(removal);
                 membership.removed += 1;
                 continue;

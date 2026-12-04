@@ -247,6 +247,7 @@ pub(super) struct EntryPoint {
 /// Where a root that a stacking context holds was, and its hitboxes, for the root that is built again in its place.
 pub(super) struct LiftedAgain {
     pub(super) at: EntryPoint,
+    z: i32,
     anchor: Option<HitboxId>,
     old: Vec<HitboxId>,
 }
@@ -279,6 +280,9 @@ pub(super) struct Splice {
     /// What the part holds is painted by a stacking context, which paints it after what is prepainted after it: where the recordings
     /// around it paint is not told by where they prepaint.
     paint_apart: bool,
+    /// The `z-index` the context orders the part by, for a part it paints: the parts of one context are painted by `z-index` and, at
+    /// one, in the order they were prepainted in, which is not the order a batch of splices is made in.
+    lift_z: Option<i32>,
     /// The hitboxes of roots that a stacking context holds and that come in: put next to the one of a root the frame has, by id,
     /// wherever it is when the splice is made (`hitboxes` is empty then: the part has none where it is prepainted).
     lifted_hitboxes: Option<LiftedHitboxes>,
@@ -526,6 +530,7 @@ impl Window {
             old_hitbox_ids: Vec::new(),
             hitboxes_by_id: false,
             paint_apart: false,
+            lift_z: None,
             lifted_hitboxes: None,
             thumbs: Vec::new(),
             operations,
@@ -621,6 +626,7 @@ impl Window {
             old_hitbox_ids,
             hitboxes_by_id: false,
             paint_apart: false,
+            lift_z: None,
             lifted_hitboxes: None,
             thumbs: Vec::new(),
             operations: Vec::new(),
@@ -653,6 +659,7 @@ impl Window {
         by_id: Option<&FxHashMap<HitboxId, usize>>,
         runs: RunEdit,
         rebuilt: bool,
+        lift_z: Option<i32>,
     ) -> Option<Splice> {
         if !self.frame_holds_hitboxes(&part.id, &part.prepaint, &part.paint, &part.hitboxes.hitboxes, &part.tab_stops, by_id) {
             return None;
@@ -689,6 +696,7 @@ impl Window {
         );
         splice.hitboxes_by_id = by_id.is_some();
         splice.paint_apart = by_id.is_some();
+        splice.lift_z = lift_z;
         Some(splice)
     }
 
@@ -697,7 +705,7 @@ impl Window {
     /// built is put: the place the old one began at, as a row of a list that is built again is. `None` if the frame does not hold
     /// what the root recorded where it recorded it.
     pub(super) fn plan_root_replacement(&self, part: &RowPart, runs: RunEdit) -> Option<(Splice, EntryPoint)> {
-        let removal = self.plan_root_removal(part, None, runs, true)?;
+        let removal = self.plan_root_removal(part, None, runs, true, None)?;
         let at = EntryPoint {
             prepaint: removal.prepaint.start.positions(),
             paint: removal.paint.start.positions(),
@@ -716,12 +724,13 @@ impl Window {
         part: &RowPart,
         by_id: &FxHashMap<HitboxId, usize>,
         runs: RunEdit,
+        z: i32,
     ) -> Option<(Splice, LiftedAgain)> {
-        let mut removal = self.plan_root_removal(part, Some(by_id), runs, true)?;
+        let mut removal = self.plan_root_removal(part, Some(by_id), runs, true, Some(z))?;
         let at = self.plan_root_entry(part, by_id, false)?;
         removal.hitboxes_by_id = false;
         let old = mem::take(&mut removal.old_hitbox_ids);
-        Some((removal, LiftedAgain { at, anchor: old.first().copied(), old }))
+        Some((removal, LiftedAgain { at, z, anchor: old.first().copied(), old }))
     }
 
     /// Where roots that come in beside the root `part` is the recording of are put, when a stacking context holds it (`by_id`
@@ -800,10 +809,12 @@ impl Window {
         paint: Range<&PaintIndex>,
         operations: Vec<PaintOperation>,
         runs: RunEdit,
+        z: i32,
     ) -> Option<Splice> {
         let mut splice = self.plan_insertion((&at.prepaint, &at.paint), at.dispatch_parent, prepaint, paint, operations, runs, None)?;
         splice.lifted_hitboxes = Some(LiftedHitboxes { anchor: anchor.0, after: anchor.1, hitboxes: mem::take(&mut splice.hitboxes) });
         splice.paint_apart = true;
+        splice.lift_z = Some(z);
         Some(splice)
     }
 
@@ -820,6 +831,7 @@ impl Window {
         let mut splice = self.plan_insertion((&again.at.prepaint, &again.at.paint), again.at.dispatch_parent, prepaint, paint, operations, runs, None)?;
         let hitboxes = mem::take(&mut splice.hitboxes);
         splice.paint_apart = true;
+        splice.lift_z = Some(again.z);
         if let Some(anchor) = again.anchor {
             splice.lifted_hitboxes = Some(LiftedHitboxes { anchor, after: false, hitboxes });
             splice.hitboxes_by_id = true;
@@ -856,19 +868,30 @@ impl Window {
         let mut lead = 0isize;
         // What the splices made so far changed in the vectors the paint writes. A part that a stacking context paints is painted after
         // every part in the flow, though it is prepainted before some of them: the parts in the flow that were made before it (they come
-        // later in the order the splices are made in) moved where it is painted.
+        // later in the order the splices are made in) moved where it is painted. The context paints its parts by `z-index` as well,
+        // and at one in the order they were prepainted in: a part of a lower `z-index` is painted before it, whatever its place in
+        // the tree, so the ones of those made before it moved it as well.
         let mut flow_painted = [0isize; FIELDS];
+        let mut lifted_painted: Vec<(i32, [isize; FIELDS])> = Vec::new();
         let lifted = self.rendered_frame.scroll.runs_lifted();
         for mut splice in splices {
+            let delta = splice.side_cuts().1.delta;
             if splice.paint_apart {
-                let moved = |at: [usize; FIELDS]| std::array::from_fn(|field| (at[field] as isize + flow_painted[field]) as usize);
+                let before: [isize; FIELDS] = std::array::from_fn(|field| {
+                    let lower = lifted_painted.iter().filter(|(z, _)| splice.lift_z.is_some_and(|mine| *z < mine));
+                    flow_painted[field] + lower.map(|(_, delta)| delta[field]).sum::<isize>()
+                });
+                let moved = |at: [usize; FIELDS]| std::array::from_fn(|field| (at[field] as isize + before[field]) as usize);
                 splice.paint.start = splice.paint.start.with_positions(moved(splice.paint.start.positions()));
                 splice.paint.end = splice.paint.end.with_positions(moved(splice.paint.end.positions()));
                 if let Some(edit) = &mut splice.runs {
-                    edit.move_painted_ops(flow_painted[OPERATIONS]);
+                    edit.move_painted_ops(before[OPERATIONS]);
+                }
+                if let Some(z) = splice.lift_z {
+                    lifted_painted.push((z, delta));
                 }
             } else {
-                for (total, delta) in flow_painted.iter_mut().zip(splice.side_cuts().1.delta) {
+                for (total, delta) in flow_painted.iter_mut().zip(delta) {
                     *total += delta;
                 }
             }
@@ -1128,6 +1151,14 @@ impl Window {
         (lifted, flow): (&FxHashSet<GlobalElementId>, &FxHashSet<GlobalElementId>),
         serial: u64,
     ) -> Vec<Rc<Origin>> {
+        let lifted_apart = !lifted.is_empty() || !flow.is_empty();
+        let by_operations = |at: &[usize; FIELDS]| match paint.start[OPERATIONS] < paint.end[OPERATIONS] {
+            true => Some(at[OPERATIONS] >= paint.end[OPERATIONS]),
+            false => match at[OPERATIONS].cmp(&paint.start[OPERATIONS]) {
+                std::cmp::Ordering::Equal => None,
+                order => Some(order.is_gt()),
+            },
+        };
         let mut dropped = Vec::new();
         let mut enclosing: Vec<GlobalElementId> = Vec::new();
         let mut nested: Vec<GlobalElementId> = Vec::new();
@@ -1165,10 +1196,16 @@ impl Window {
                 // Its paint is where its prepaint is, next to the root.
                 let at_paint = origin.paint_in(serial).map(|at| {
                     // A root that a stacking context holds is painted after the roots around it, which it is prepainted among: where it
-                    // paints is told by the place it is painted in, and what is in the flow is before a part that such a root is.
-                    let is_after = match (nth == 0, held, paint_apart) {
-                        (true, (true, _), false) => at.positions()[OPERATIONS] >= paint.end[OPERATIONS],
-                        (true, (_, true), true) => false,
+                    // paints is not told by where it prepaints, and neither is where any recording does that is not a root of the
+                    // scrollers' content (a root after the scroller, in the flow, is painted before what the scroller's context lifts;
+                    // a root the context lifts at another `z-index`). What every recording says of where it paints is where it is: the
+                    // part tells what is before it and what is after it by that, where it can. A recording that begins at a part that
+                    // paints nothing (a point) is told by where it prepaints, and the roots of the content by what they are.
+                    let placed = if lifted_apart { by_operations(&at.positions()) } else { None };
+                    let is_after = match (placed, nth == 0, held, paint_apart) {
+                        (Some(is_after), ..) => is_after,
+                        (None, true, (true, _), false) => at.positions()[OPERATIONS] >= paint.end[OPERATIONS],
+                        (None, true, (_, true), true) => false,
                         _ => after.unwrap_or_else(|| paint.is_after(&at.positions())),
                     };
                     at.with_positions(paint.shift(&at.positions(), is_after))
