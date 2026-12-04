@@ -12,7 +12,7 @@
 //! **A culled root that comes into reach.** A child that is a relocatable root and was culled has a run with nothing in it
 //! ([`Culled::run`]). When a scroll puts it where culling would keep it, and the owner knows how to build it
 //! ([`Window::set_scroll_patch_builder`], [`crate::ScrollPatchBuilder::knows`]), the root is built again at the box it has, under the
-//! surroundings captured at the root when it was culled and painted ([`DivFrame::places`]: the root can be in any box of the scroller),
+//! surroundings captured at the root when it was culled and painted ([`DivFrame::captured`]: the root can be in any box of the scroller),
 //! and put in the place of the empty run, as a row of a list that is built again is (`rebuild.rs`). A child that is not a root, or
 //! the owner does not know, holds the frame as before ([`ScrollPatchCause::Entered`]).
 //!
@@ -146,13 +146,13 @@ impl Reaches {
 pub(super) struct Culled {
     reaches: Reaches,
     /// The root of the child, when the child is a relocatable root that is the one run its culled prepaint left, and the scroller
-    /// captured the surroundings it was prepainted in ([`DivFrame::places`]).
+    /// captured the surroundings it was prepainted in ([`DivFrame::captured`]).
     run: Option<GlobalElementId>,
 }
 
 /// The surroundings a culled root is prepainted and painted in, which a scroll that puts it into reach builds it in again. They are
 /// those of the box that holds it, whichever box that is.
-pub(super) struct RunPlace {
+pub(super) struct CapturedRun {
     prepaint: Rc<RowSurroundings>,
     paint: Option<Rc<RowSurroundings>>,
     /// What culling measured the root against when it was kept, if it measured both ways: the scroll that puts the root clear of the clip
@@ -161,9 +161,19 @@ pub(super) struct RunPlace {
 }
 
 impl DivFrame {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn captured_ids(&self) -> impl Iterator<Item = &GlobalElementId> {
+        self.captured.keys()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) fn culled_ids(&self) -> impl Iterator<Item = &GlobalElementId> {
+        self.culled.iter().filter_map(|culled| culled.run.as_ref())
+    }
+
     /// The surroundings the culled root `run` is prepainted and painted in, if the scroller captured both.
     pub(super) fn run_surroundings(&self, run: &GlobalElementId) -> Option<(Rc<RowSurroundings>, Rc<RowSurroundings>)> {
-        let place = self.places.get(run)?;
+        let place = self.captured.get(run)?;
         Some((place.prepaint.clone(), place.paint.clone()?))
     }
 
@@ -171,7 +181,7 @@ impl DivFrame {
     fn run_stays_apart(&self, run: &GlobalElementId, shift: Point<Pixels>) -> bool {
         let reaches = match self.culled.iter().find(|culled| culled.run.as_ref() == Some(run)) {
             Some(culled) => Some(&culled.reaches),
-            None => self.places.get(run).and_then(|place| place.reaches.as_ref()),
+            None => self.captured.get(run).and_then(|place| place.reaches.as_ref()),
         };
         reaches.is_some_and(|reaches| reaches.stays_apart(shift))
     }
@@ -240,8 +250,8 @@ pub(crate) struct DivFrame {
     scrolled: Point<Pixels>,
     /// Where each root was prepainted and painted, for it to be built there when a scroll puts it into reach or its recording runs
     /// out of the region it was made for.
-    places: FxHashMap<GlobalElementId, RunPlace>,
-    /// The offset the places were captured at, which the element offset in them is of.
+    captured: FxHashMap<GlobalElementId, CapturedRun>,
+    /// The offset the surroundings were captured at, which the element offset in them is of.
     pub(super) captured_at: Point<Pixels>,
     /// The element offset around the scroller and the origin phase around its children, which with the scroll offset put the boxes of
     /// layout where the window has them (`Window::layout_unsnapped_bounds`).
@@ -351,7 +361,7 @@ impl Window {
             _ => {
                 frame.mark_nested();
                 let start = frame.runs.len();
-                frame.open.push(OpenList { id, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), places: FxHashMap::default(), lifted_hitboxes: Vec::new() });
+                frame.open.push(OpenList { id, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), captured: FxHashMap::default(), lifted_hitboxes: Vec::new() });
             }
         }
         Some(mark)
@@ -404,7 +414,7 @@ impl Window {
             phase,
             place,
             clip,
-            places: open.places,
+            captured: open.captured,
             captured_at: scrolled,
             culled: open.culled,
             unrooted,
@@ -492,11 +502,11 @@ impl Window {
         if root {
             self.next_frame.scroll.note_lifted_runs(ticket.runs_start, z);
             // A root that a stacking context holds is built again inside the lift it was prepainted in, which the context paints.
-            if self.scroll_patch_keeps_run_places() && self.next_frame.scroll.runs.len() == ticket.runs_start + 1 {
+            if self.scroll_patch_keeps_run_surroundings() && self.next_frame.scroll.runs.len() == ticket.runs_start + 1 {
                 let frame = &mut self.next_frame.scroll;
                 let (run, around) = (frame.runs[ticket.runs_start].id.clone(), frame.runs[ticket.runs_start].around.clone());
                 if let (Some(around), Some(open)) = (around, frame.open.last_mut().filter(|open| open.div)) {
-                    open.places.insert(run, RunPlace { prepaint: around.clone(), paint: Some(around), reaches: None });
+                    open.captured.insert(run, CapturedRun { prepaint: around.clone(), paint: Some(around), reaches: None });
                 }
             }
             return;
@@ -518,7 +528,7 @@ impl Window {
 
     /// The child just tested was culled: where culling looked for it is what the scroller keeps of it. `root` says it is a
     /// relocatable root, whose surroundings are kept for a builder to build it in. The child is prepainted next, and
-    /// [`Window::scroll_patch_note_culled_root`] is told what came of it.
+    /// [`Window::scroll_patch_note_child_root`] is told what came of it.
     pub(crate) fn scroll_patch_note_culled(&mut self, root: bool) -> ChildMark {
         let frame = &mut self.next_frame.scroll;
         if frame.cull.reaches.is_empty() || self.retained.relocation.is_some() {
@@ -540,7 +550,7 @@ impl Window {
 
     /// Whether the roots of the scroller that is a `div` and is open are kept with the surroundings they are built in: the owner can
     /// build them ([`Window::set_scroll_patch_builder`]), and this is a frame that is noted.
-    pub(crate) fn scroll_patch_keeps_run_places(&self) -> bool {
+    pub(crate) fn scroll_patch_keeps_run_surroundings(&self) -> bool {
         self.scroll_patch.builder.is_some()
             && self.next_frame.scroll.open.last().is_some_and(|open| open.div)
             && self.retained.relocation.is_none()
@@ -575,7 +585,7 @@ impl Window {
             if let Some(culled) = child.culled.and_then(|entry| open.culled.get_mut(entry)) {
                 culled.run = Some(run.clone());
             }
-            open.places.insert(run, RunPlace { prepaint, paint: None, reaches });
+            open.captured.insert(run, CapturedRun { prepaint, paint: None, reaches });
         }
     }
 
@@ -588,12 +598,12 @@ impl Window {
     /// of for the root to be built in.
     pub(crate) fn scroll_patch_note_run_painted(&mut self, id: &GlobalElementId, box_node: DispatchNodeId) {
         let Some(scroller) = self.next_frame.scroll.painting else { return };
-        let kept = self.next_frame.scroll.divs.iter().find(|div| div.id == scroller).is_some_and(|div| div.places.contains_key(id));
+        let kept = self.next_frame.scroll.divs.iter().find(|div| div.id == scroller).is_some_and(|div| div.captured.contains_key(id));
         if !kept {
             return;
         }
         let Some(paint) = self.run_surroundings(Place::Paint, box_node) else { return };
-        if let Some(place) = self.next_frame.scroll.divs.iter_mut().find(|div| div.id == scroller).and_then(|div| div.places.get_mut(id)) {
+        if let Some(place) = self.next_frame.scroll.divs.iter_mut().find(|div| div.id == scroller).and_then(|div| div.captured.get_mut(id)) {
             place.paint = Some(paint);
         }
     }
@@ -602,7 +612,7 @@ impl Window {
     /// leaves out. A box is told apart from the others of the frame by its node in the dispatch tree, which the caller says: the
     /// node that is open when the children begin and not the one that is open at the child, which is inside the child before it.
     fn run_surroundings(&mut self, place: Place, box_node: DispatchNodeId) -> Option<Rc<RowSurroundings>> {
-        if let Some((held, surroundings)) = &self.next_frame.scroll.run_places[place as usize]
+        if let Some((held, surroundings)) = &self.next_frame.scroll.box_surroundings[place as usize]
             && *held == box_node
         {
             return Some(surroundings.clone());
@@ -616,7 +626,7 @@ impl Window {
         // The node a root's own nodes hang off is the open one of the splice that builds it (`EntryPoint`), and not what was open when the
         // surroundings were captured: there is none to keep.
         let surroundings = self.capture_row_surroundings_under(None)?;
-        self.next_frame.scroll.run_places[place as usize] = Some((box_node, surroundings.clone()));
+        self.next_frame.scroll.box_surroundings[place as usize] = Some((box_node, surroundings.clone()));
         Some(surroundings)
     }
 
@@ -758,8 +768,10 @@ impl Window {
         let shift = now - before;
 
         // A culled root that comes into reach is built where it is, if the owner knows how to build it; any other child that does holds the frame.
+        // A root that leaves is taken out of the frame, whatever it comes to: it is not built.
         let mut rebuilding = Vec::new();
-        for culled in div.culled.iter().filter(|culled| !culled.reaches.stays_apart(shift)) {
+        let staying = div.culled.iter().filter(|culled| culled.run.as_ref().is_none_or(|run| !leaving.contains(run)));
+        for culled in staying.filter(|culled| !culled.reaches.stays_apart(shift)) {
             match culled.run.as_ref().filter(|run| self.run_is_buildable(div, run, false, cx)) {
                 Some(run) => rebuilding.push(run.clone()),
                 None => held.cause(ScrollPatchCause::Entered),
@@ -923,7 +935,7 @@ impl Window {
     /// Whether the root `run` of the scroller `div` can be built where it is: the owner knows it, the scroller kept the surroundings it
     /// is built in, and it is not lifted into a stacking context unless `lifted` says that one may be (the sticky box of a scroller is).
     fn run_is_buildable(&self, div: &DivFrame, run: &GlobalElementId, lifted: bool, cx: &App) -> bool {
-        self.scroll_patch.builder.as_ref().is_some_and(|builder| run.last().is_some_and(|name| builder.knows(name, cx)))
+        self.scroll_patch.builder.as_ref().is_some_and(|builder| builder.knows(run, cx))
             && div.run_surroundings(run).is_some()
             && self.div_runs(div.id).any(|(_, held)| held.id == *run && (lifted || !held.lifted))
     }
@@ -1099,9 +1111,12 @@ impl Window {
         let (built, culled): (Vec<Culled>, Vec<Culled>) =
             mem::take(&mut div.culled).into_iter().partition(|culled| culled.run.as_ref().is_some_and(|run| prediction.rebuilding.contains(run)));
         div.culled = culled;
+        // The roots that left are not in the frame any more: what was kept to build them is not, and a culled one is not left out of it.
+        div.culled.retain(|culled| culled.run.as_ref().is_none_or(|run| !prediction.leaving.contains(run)));
+        div.captured.retain(|run, _| !prediction.leaving.contains(run));
         // What the root was culled by is what a recording that runs out is judged by while it is kept.
         for entry in built {
-            if let Some(place) = entry.run.as_ref().and_then(|run| div.places.get_mut(run)) {
+            if let Some(place) = entry.run.as_ref().and_then(|run| div.captured.get_mut(run)) {
                 place.reaches = Some(entry.reaches);
             }
         }
@@ -1109,7 +1124,7 @@ impl Window {
         for culled in &mut div.culled {
             culled.reaches.shift(shift);
         }
-        for place in div.places.values_mut() {
+        for place in div.captured.values_mut() {
             if let Some(reaches) = &mut place.reaches {
                 reaches.shift(shift);
             }

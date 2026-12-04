@@ -492,12 +492,12 @@ struct PageBuilder {
 }
 
 impl ScrollPatchBuilder for PageBuilder {
-    fn knows(&self, id: &ElementId, _: &App) -> bool {
-        self.knows && matches!(id, ElementId::NamedInteger(name, _) if name == "row" || name == "head")
+    fn knows(&self, id: &crate::GlobalElementId, _: &App) -> bool {
+        self.knows && matches!(id.last(), Some(ElementId::NamedInteger(name, _)) if name == "row" || name == "head")
     }
 
-    fn build(&self, id: &ElementId, _: &mut Window, _: &mut App) -> Option<crate::AnyElement> {
-        match id {
+    fn build(&self, id: &crate::GlobalElementId, _: &mut Window, _: &mut App) -> Option<crate::AnyElement> {
+        match id.last()? {
             ElementId::NamedInteger(name, ix) if name == "row" && self.builds => Some(self.page.row(*ix as usize)),
             ElementId::NamedInteger(name, section) if name == "head" && self.builds => Some(self.page.head(*section as usize)),
             _ => None,
@@ -2232,6 +2232,61 @@ fn roots_that_a_commit_took_out_are_taken_out_by_the_translate(cx: &mut TestAppC
         assert_eq!((counters.mispredicted, counters.rows_built), (0, 0), "{what}: {counters:?}");
         assert_the_same(&translated, &built, &counters, what);
     }
+}
+
+/// [`after_removals`] with the owner able to build the roots.
+fn after_removals_built(cx: &mut TestAppContext, page: Page, patch: bool, steps: &[(f32, &[usize])]) -> (Vec<String>, crate::ScrollPatchCounters) {
+    let fixture = Fixture::open_with_builder(cx, page);
+    fixture.watch_removals(cx);
+    fixture.with_window(cx, |window| window.set_scroll_patch(patch));
+    let frames = steps
+        .iter()
+        .map(|(by, rows)| {
+            fixture.point_at(cx, 10., 12.);
+            fixture.remove(rows);
+            fixture.scroll(cx, 10., 12., *by);
+            fixture.with_window(cx, shown_reachable)
+        })
+        .collect();
+    (frames, fixture.counters(cx))
+}
+
+/// Roots in the flow, near the end of the scroller, so that the last ones are culled and come into reach by a wheel of 80 from there.
+fn flow_page_at_the_end() -> Page {
+    let mut page = Page::standard();
+    page.spacer = false;
+    page
+}
+
+#[gpui::test]
+fn a_culled_root_that_leaves_in_the_commit_that_would_bring_it_into_reach_is_taken_out_and_not_built(cx: &mut TestAppContext) {
+    // The last root is 2970 from the top, beyond the overscan of the clip at 2700; a wheel of 80 would bring it within it, and it is gone in
+    // the commit (a root at the end is taken out without moving the ones that stay).
+    let steps: [(f32, &[usize]); 3] = [(2700., &[]), (80., &[99]), (10., &[])];
+    let (translated, counters) = after_removals_built(cx, flow_page_at_the_end(), true, &steps);
+    let (built, off) = after_removals_built(cx, flow_page_at_the_end(), false, &steps);
+    assert_eq!(off.frames, 0, "{off:?}");
+    assert_eq!((counters.mispredicted, counters.rows_removed), (0, 1), "{counters:?}");
+    assert_eq!(counters.patched, 3, "{counters:?}");
+    assert_the_same(&translated, &built, &counters, "a culled root that leaves");
+}
+
+#[gpui::test]
+fn what_a_scroller_keeps_to_build_a_root_goes_when_the_root_leaves(cx: &mut TestAppContext) {
+    let fixture = Fixture::open_with_builder(cx, flow_page_at_the_end());
+    fixture.watch_removals(cx);
+    let kept = |fixture: &Fixture, cx: &mut TestAppContext| fixture.with_window(cx, |window| window.rendered_frame.scroll.roots_kept_to_build());
+    fixture.point_at(cx, 10., 12.);
+    fixture.scroll(cx, 10., 12., 2700.);
+    let (captured, culled) = kept(&fixture, cx);
+    let (row_98, row_99) = (ElementId::from(("row", 98usize)), ElementId::from(("row", 99usize)));
+    assert!(captured.contains(&row_99) && culled.contains(&row_99) && captured.contains(&row_98), "{captured:?} {culled:?}");
+    fixture.remove(&[99]);
+    fixture.scroll(cx, 10., 12., 80.);
+    assert_eq!(fixture.counters(cx).rows_removed, 1, "{:?}", fixture.counters(cx));
+    let (captured, culled) = kept(&fixture, cx);
+    assert!(!captured.contains(&row_99) && !culled.contains(&row_99), "a root that left is kept for nothing: {captured:?} {culled:?}");
+    assert!(captured.contains(&row_98), "{captured:?} {culled:?}");
 }
 
 #[gpui::test]

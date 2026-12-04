@@ -2169,6 +2169,9 @@ fn prepaint_unlifted_child(
     cx: &mut App,
 ) {
     let mut tested = false;
+    let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
+    // A root of a scroller that is kept with the surroundings it is built in, which a scroll can build again.
+    let kept_as_root = is_root && window.scroll_patch_keeps_run_surroundings();
     if let Some(outset) = child.cull_outset()
         && let Some(layout_id) = layout_id
         && !window.is_culling()
@@ -2176,8 +2179,7 @@ fn prepaint_unlifted_child(
         && child.lift_z().is_none()
     {
         let bounds = window.layout_bounds(layout_id);
-        if window.lies_outside_the_mask(layout_id, bounds, outset) {
-            let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
+        if window.lies_outside_the_mask(layout_id, bounds, outset, kept_as_root) {
             let culled = window.scroll_patch_note_culled(is_root);
             child.prepaint_culled(window, cx);
             window.scroll_patch_note_child_root(culled);
@@ -2185,10 +2187,7 @@ fn prepaint_unlifted_child(
         }
         tested = true;
     }
-    let kept = window.scroll_patch_keeps_run_places().then(|| {
-        let is_root = child.downcast_mut::<crate::Retained>().is_some_and(|root| root.is_relocatable());
-        window.scroll_patch_note_kept(is_root, tested)
-    });
+    let kept = window.scroll_patch_keeps_run_surroundings().then(|| window.scroll_patch_note_kept(kept_as_root, tested));
     child.prepaint(window, cx);
     if let Some(kept) = kept {
         window.scroll_patch_note_child_root(kept);

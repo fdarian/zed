@@ -386,8 +386,10 @@ pub struct ScrollPatchCounters {
     pub rows_rebuilt: u64,
     /// The rows those frames took out of the frame because they left.
     pub rows_removed: u64,
-    /// The roots of a `div` scroller that those frames built again where they were, because the scroll put a culled one into reach
-    /// (see [`Window::set_scroll_patch_builder`]). Not counted in `rows_built`.
+    /// The roots of a `div` scroller that those frames built again where they were (see [`Window::set_scroll_patch_builder`]): a culled
+    /// one that the scroll put into reach, a sticky one that is stuck to the scrollport or pushed out by its parent where the scroll
+    /// puts it, and one whose recording ran out of the region it was made for or whose clip was not the one it was recorded under
+    /// (`runs_uncovered`). Not counted in `rows_built`.
     pub runs_rebuilt: u64,
     /// Of those, the roots whose recording ran out of the region it was made for or whose clip was not the one it was recorded under,
     /// where culling would keep them: the others came into reach out of culling.
@@ -453,6 +455,16 @@ pub(super) struct RunEdit {
     /// (a stacking context paints what it lifts where it paints it): the ranges the frame's other runs and scrollers keep
     /// move by where they are, and not by the runs' place among the runs.
     pub(super) by_position: bool,
+}
+
+impl RunEdit {
+    /// The runs that come in were made for the operations of the frame as they were planned, and `by` operations were put in the flow before
+    /// them since.
+    pub(super) fn move_painted_ops(&mut self, by: isize) {
+        for run in &mut self.added {
+            run.ops = shifted(&run.ops, by);
+        }
+    }
 }
 
 /// A retained root painted inside a list.
@@ -650,8 +662,8 @@ struct OpenList {
     anchored: bool,
     /// The children of a scroller that culling left out.
     culled: Vec<div::Culled>,
-    /// Where the culled roots among them are prepainted.
-    places: FxHashMap<GlobalElementId, div::RunPlace>,
+    /// The surroundings captured at each root of a `div` scroller, for it to be built again where it is.
+    captured: FxHashMap<GlobalElementId, div::CapturedRun>,
     /// The hitboxes of the children that are lifted and are not roots.
     lifted_hitboxes: Vec<HitboxId>,
 }
@@ -682,16 +694,6 @@ pub(crate) struct RootMark {
     depth: u32,
 }
 
-impl RunEdit {
-    /// The runs that come in were made for the operations of the frame as they were planned, and `by` operations were put in the flow before
-    /// them since.
-    pub(super) fn move_painted_ops(&mut self, by: isize) {
-        for run in &mut self.added {
-            run.ops = shifted(&run.ops, by);
-        }
-    }
-}
-
 /// What a frame knows for the frame after it to be translated from.
 #[derive(Default)]
 pub(crate) struct ScrollFrame {
@@ -704,9 +706,12 @@ pub(crate) struct ScrollFrame {
     /// What culling tested for the child it last culled, see [`Window::scroll_patch_note_culled`].
     cull: div::CullTrace,
     /// The surroundings of the box whose culled roots were last prepainted and painted, which the roots of one box share
-    /// ([`Window::scroll_patch_note_culled_painted`]), and the scroller that is painting its children.
-    run_places: [Option<(DispatchNodeId, Rc<RowSurroundings>)>; 2],
+    /// ([`Window::scroll_patch_note_run_painted`]), and the scroller that is painting its children.
+    box_surroundings: [Option<(DispatchNodeId, Rc<RowSurroundings>)>; 2],
     painting: Option<ScrollerId>,
+    /// The runs that a stacking context holds and has not painted yet, by id: where among the runs each is. The context paints them after
+    /// the roots around them, which come after them among the runs, so the paint of a root that is no run does not look for its run.
+    lifted_unpainted: FxHashMap<GlobalElementId, usize>,
     /// Where each sticky box prepainted in the frame was held, in the order they were placed in.
     sticky_placements: RefCell<Vec<crate::sticky::Placement>>,
     /// Where in `runs` the paint of the roots is.
@@ -726,9 +731,10 @@ impl ScrollFrame {
         self.row = None;
         self.painted = 0;
         self.cull.reset();
-        self.run_places = Default::default();
+        self.box_surroundings = Default::default();
         self.painting = None;
         self.sticky_placements.get_mut().clear();
+        self.lifted_unpainted.clear();
     }
 
     pub(crate) fn note_sticky_placement(&self, placement: crate::sticky::Placement) {
@@ -755,6 +761,14 @@ impl ScrollFrame {
         self.runs.len()
     }
 
+    /// The roots the scrollers that are a `div` keep the surroundings to build, and the children they keep as culled, by element id.
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn roots_kept_to_build(&self) -> (Vec<ElementId>, Vec<ElementId>) {
+        let captured = self.divs.iter().flat_map(|div| div.captured_ids());
+        let culled = self.divs.iter().flat_map(|div| div.culled_ids());
+        (captured.filter_map(|id| id.last().cloned()).collect(), culled.filter_map(|id| id.last().cloned()).collect())
+    }
+
     /// The roots of the scrollers' content that a stacking context holds, and the ones that are painted in the flow. The first are painted
     /// after the second, whatever their order among the runs.
     pub(super) fn runs_lifted(&self) -> (FxHashSet<GlobalElementId>, FxHashSet<GlobalElementId>) {
@@ -768,9 +782,10 @@ impl ScrollFrame {
 
     /// The runs from `from` on were handed to a stacking context.
     pub(crate) fn note_lifted_runs(&mut self, from: usize, z: i32) {
-        for run in self.runs.iter_mut().skip(from) {
+        for (at, run) in self.runs.iter_mut().enumerate().skip(from) {
             run.lifted = true;
             run.lift_z = Some(z);
+            self.lifted_unpainted.insert(run.id.clone(), at);
         }
     }
 
@@ -1207,12 +1222,13 @@ pub(crate) type ScrollPatchMoved = Rc<dyn Fn(&mut Window, &mut App, Point<Pixels
 /// What the owner of a window gives it to build the retained roots of a `div` scroller where they are, see
 /// [`Window::set_scroll_patch_builder`].
 pub trait ScrollPatchBuilder {
-    /// Whether [`Self::build`] has an element for the root `id`. Asked when a scroll is classified, before anything is built: a culled
-    /// root that comes into reach and the owner does not know holds the frame whole ([`ScrollPatchCause::Entered`]) at no cost.
-    fn knows(&self, id: &ElementId, cx: &App) -> bool;
+    /// Whether [`Self::build`] has an element for the root `id`, the id the root is kept under (the ids of the elements around it
+    /// and its own, last). Asked when a scroll is classified, before anything is built: a culled root that comes into reach and the
+    /// owner does not know holds the frame whole ([`ScrollPatchCause::Entered`]) at no cost.
+    fn knows(&self, id: &GlobalElementId, cx: &App) -> bool;
 
     /// The element for the root `id`, as its tree has it now; `None` if the owner cannot build it after all, which declines the translate.
-    fn build(&self, id: &ElementId, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
+    fn build(&self, id: &GlobalElementId, window: &mut Window, cx: &mut App) -> Option<AnyElement>;
 }
 
 #[derive(Default)]
@@ -1290,7 +1306,8 @@ impl Window {
         self.scroll_patch.running = running;
     }
 
-    /// Lets the owner of the window build a retained root of a `div` scroller by the id it was built with, as its tree has it now,
+    /// Lets the owner of the window build a retained root of a `div` scroller by the id it is kept under (the ids of the elements around it
+    /// and its own, last), as its tree has it now,
     /// so that a frame that moves the content of the scroller can build a root that the scroll brings into reach after culling left it
     /// out, instead of being built whole ([`ScrollPatchCause::Entered`]). The root is built at the box layout has for it: the
     /// element is asked to lay out onto the node the root has (a build that asks for another node or another layout declines the
@@ -1389,7 +1406,7 @@ impl Window {
             Some(open) if open.id == id => frame.runs.truncate(open.start),
             _ => {
                 frame.mark_nested();
-                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, clipped: false, anchored: false, culled: Vec::new(), places: FxHashMap::default(), lifted_hitboxes: Vec::new() })
+                frame.open.push(OpenList { id, start: frame.runs.len(), div: false, nested: false, clipped: false, anchored: false, culled: Vec::new(), captured: FxHashMap::default(), lifted_hitboxes: Vec::new() })
             }
         }
     }
@@ -1457,7 +1474,7 @@ impl Window {
     pub(crate) fn scroll_patch_begin_entering(&mut self, div: ScrollerId) {
         let frame = &mut self.next_frame.scroll;
         let start = frame.runs.len();
-        frame.open.push(OpenList { id: div, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), places: FxHashMap::default(), lifted_hitboxes: Vec::new() });
+        frame.open.push(OpenList { id: div, start, div: true, nested: false, clipped: false, anchored: false, culled: Vec::new(), captured: FxHashMap::default(), lifted_hitboxes: Vec::new() });
     }
 
     /// The runs of the children the scratch frame prepainted for a `div` scroller.
@@ -1575,7 +1592,9 @@ impl Window {
             frame.runs[from + offset].ops = ops_start..end;
             frame.runs[from + offset].paint_mask = paint_mask;
             frame.painted = from + offset + 1;
-        } else if let Some(run) = frame.runs[..from].iter_mut().find(|run| run.id == *id && run.ops.is_empty()) {
+        } else if let Some(at) = frame.lifted_unpainted.remove(id)
+            && let Some(run) = frame.runs.get_mut(at).filter(|run| run.id == *id && run.ops.is_empty())
+        {
             // A root that a stacking context paints is painted after the ones in the flow around it, which come after it in the order they
             // are prepainted in.
             run.ops = ops_start..end;
@@ -2584,11 +2603,26 @@ impl Window {
     /// paints it; then what they left is taken out for the splice that puts it in the frame shown next to that root. Nothing of
     /// the frame shown is written.
     fn build_enter_group(&mut self, prediction: &Prediction, group: EnterIn, cx: &mut App) -> Result<RowsBuilt, ScrollApplyDecline> {
+        // The roots were laid out as roots, which is not the layout of the page they are put in.
+        self.build_roots_in_scratch(true, cx, |window, cx| {
+            window.build_enter_group_in(prediction.list, prediction.shift, &prediction.entering[group.group], &group, cx)
+        })
+    }
+
+    /// Runs `build`, which builds roots of a `div` scroller for a translate in the scratch frame, and leaves the window as it was but for
+    /// the layout nodes the roots asked for. `laid_out_as_roots` says that the roots were laid out as roots of their own and not onto the nodes
+    /// they have in the page. What the roots asked for the next frame is not asked of the frame that follows, which builds them again.
+    pub(super) fn build_roots_in_scratch(
+        &mut self,
+        laid_out_as_roots: bool,
+        cx: &mut App,
+        build: impl FnOnce(&mut Self, &mut App) -> Result<RowsBuilt, ScrollApplyDecline>,
+    ) -> Result<RowsBuilt, ScrollApplyDecline> {
         self.requested_autoscroll = None;
         let outside_pass = mem::replace(&mut self.draw_pass, 1);
         let scratch = self.begin_scratch(cx);
         let callbacks_from = self.next_frame_callbacks.borrow().len();
-        let built = self.build_enter_group_in(prediction.list, prediction.shift, &prediction.entering[group.group], &group, cx);
+        let built = build(self, cx);
         let serial = self.building_serial();
         crate::view::remap_cached_views(&mut self.element_states, serial, &mut |_, _| false);
         if built.is_err() {
@@ -2597,8 +2631,9 @@ impl Window {
         }
         let callbacks = callbacks_from..self.next_frame_callbacks.borrow().len();
         self.forget_frame_callbacks(&[callbacks]);
-        // The roots were laid out as roots, which is not the layout of the page they are put in.
-        self.layout_engine_mut().mark_computed_unplaced();
+        if laid_out_as_roots {
+            self.layout_engine_mut().mark_computed_unplaced();
+        }
         self.clear_scratch_pass(scratch.layouts, cx, false);
         self.a11y.resume(scratch.a11y_was_active);
         self.draw_pass = outside_pass;
@@ -2633,9 +2668,6 @@ impl Window {
             if self.peek_element_state(&run.id, |state: &RetainedState| state.is_scroll_movable()) != Some(true) {
                 return Err(ScrollApplyDecline::Row);
             }
-        }
-        if !self.next_frame.tab_stops.insertion_history.is_empty() {
-            return Err(ScrollApplyDecline::Row);
         }
         let (hitboxes_at, operations_at) = (group.at.prepaint[HITBOXES], group.at.paint[OPERATIONS]);
         for run in &mut runs {
@@ -2720,11 +2752,17 @@ impl Window {
             return Err(ScrollApplyDecline::Row);
         }
         let prepaint_end = self.prepaint_index();
+        let (paint_start, paint_end) = self.paint_lifted_in_scratch(lifted, cx)?;
+        Ok((effects, prepaint_end, paint_start, paint_end))
+    }
 
+    /// Paints what the roots of the scratch frame handed to the stacking context they were prepainted in, as the context paints it, and
+    /// says where the paint begins and ends. The scratch frame has no node open where the context is: the node the context paints the
+    /// roots from is a stand-in, made after what the roots prepainted and taken out of the frame with it. A root that registered a tab
+    /// stop is declined: where the context puts it in the tab order is not told by a frame of the roots alone.
+    pub(super) fn paint_lifted_in_scratch(&mut self, mut lifted: Vec<LiftedElement>, cx: &mut App) -> Result<(PaintIndex, PaintIndex), ScrollApplyDecline> {
         self.invalidator.set_phase(DrawPhase::Paint);
         let paint_start = self.paint_index();
-        // The scratch frame has no node open where the context is: the node the context paints the roots from is a stand-in, made
-        // after what the roots prepainted and taken out of the frame with it.
         let context_node = self.next_frame.dispatch_tree.push_node();
         self.begin_lift_paint();
         for entry in &mut lifted {
@@ -2734,7 +2772,10 @@ impl Window {
         self.end_lift_paint(log..log);
         self.next_frame.dispatch_tree.pop_node();
         let paint_end = self.paint_index();
-        Ok((effects, prepaint_end, paint_start, paint_end))
+        if !self.next_frame.tab_stops.insertion_history.is_empty() {
+            return Err(ScrollApplyDecline::Row);
+        }
+        Ok((paint_start, paint_end))
     }
 
     fn build_row_group_in(

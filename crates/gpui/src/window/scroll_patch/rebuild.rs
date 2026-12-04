@@ -70,23 +70,8 @@ impl Window {
     /// shown is written.
     pub(super) fn build_run_again(&mut self, prediction: &Prediction, group: RunAgain, cx: &mut App) -> Result<RowsBuilt, ScrollApplyDecline> {
         debug_assert!(prediction.div.is_some(), "only the translate of a `div` builds its roots again");
-        self.requested_autoscroll = None;
-        let outside_pass = mem::replace(&mut self.draw_pass, 1);
-        let scratch = self.begin_scratch(cx);
-        let callbacks_from = self.next_frame_callbacks.borrow().len();
-        let built = self.build_run_again_in(group, cx);
-        let serial = self.building_serial();
-        crate::view::remap_cached_views(&mut self.element_states, serial, &mut |_, _| false);
-        if built.is_err() {
-            let recordings = mem::take(&mut self.next_frame.retained_recordings);
-            self.forget_recordings(recordings);
-        }
-        let callbacks = callbacks_from..self.next_frame_callbacks.borrow().len();
-        self.forget_frame_callbacks(&[callbacks]);
-        self.clear_scratch_pass(scratch.layouts, cx, false);
-        self.a11y.resume(scratch.a11y_was_active);
-        self.draw_pass = outside_pass;
-        built
+        // The root is laid out onto the node it has in the page.
+        self.build_roots_in_scratch(false, cx, |window, cx| window.build_run_again_in(group, cx))
     }
 
     fn build_run_again_in(&mut self, group: RunAgain, cx: &mut App) -> Result<RowsBuilt, ScrollApplyDecline> {
@@ -180,8 +165,7 @@ impl Window {
     ) -> Result<(AnyElement, Effects), ScrollApplyDecline> {
         self.invalidator.set_phase(DrawPhase::Prepaint);
         let before = self.effects();
-        let name = group.id.last().ok_or(ScrollApplyDecline::Row)?;
-        let mut element = builder.build(name, self, cx).ok_or(ScrollApplyDecline::Row)?;
+        let mut element = builder.build(&group.id, self, cx).ok_or(ScrollApplyDecline::Row)?;
         let root = self.peek_element_state(&group.id, |state: &RetainedState| state.layout_root()).ok_or(ScrollApplyDecline::Row)?;
         if !self.layout_node_alive(root) {
             return Err(ScrollApplyDecline::Height);
@@ -265,25 +249,12 @@ impl Window {
             handed = true;
         })?;
         debug_assert!(handed, "the root is handed to the context it was prepainted in");
-        let mut lifted = self.end_stacking_context(hitboxes_start);
+        let lifted = self.end_stacking_context(hitboxes_start);
         if lifted.len() != 1 || lifted[0].z != z {
             return Err(ScrollApplyDecline::Row);
         }
         let prepaint_end = self.prepaint_index();
-
-        self.invalidator.set_phase(DrawPhase::Paint);
-        let paint_start = self.paint_index();
-        // The scratch frame has no node open where the context is: the node the context paints the root from is a stand-in, made after
-        // what the root prepainted and taken out of the frame with it.
-        let context_node = self.next_frame.dispatch_tree.push_node();
-        self.begin_lift_paint();
-        for entry in &mut lifted {
-            self.paint_lifted(entry, context_node, cx);
-        }
-        let log = self.next_frame.tab_stops.paint_index();
-        self.end_lift_paint(log..log);
-        self.next_frame.dispatch_tree.pop_node();
-        let paint_end = self.paint_index();
+        let (paint_start, paint_end) = self.paint_lifted_in_scratch(lifted, cx)?;
         Ok((effects, prepaint_end, paint_start, paint_end))
     }
 }

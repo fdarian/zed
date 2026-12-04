@@ -5262,11 +5262,16 @@ impl Window {
     /// Not while the pointer is captured by an element, which has to keep its hitbox. An
     /// accessibility tree does not stop it: a culled subtree still pushes its nodes, as clipped
     /// content stays in the tree.
+    ///
+    /// `kept_as_root` says that a scroller keeps a record of the child if culling leaves it in (a root it may build again): a scroll that
+    /// moves the content is judged by the same two tests, so what is painted below the child is measured for it even when its own box
+    /// is clear of the mask.
     pub(crate) fn lies_outside_the_mask(
         &mut self,
         layout_id: LayoutId,
         bounds: Bounds<Pixels>,
         outset: Edges<Pixels>,
+        kept_as_root: bool,
     ) -> bool {
         let mask = self.content_mask().bounds;
         let slack = px(1.);
@@ -5289,8 +5294,7 @@ impl Window {
         // Most children are inside the mask, and their own box says so before anything below
         // them is looked at.
         if !apart(reach) {
-            // A scroll that moves the content is judged by the same two tests, so the second is made for a child it keeps a record of.
-            if tracing && self.scroll_patch_keeps_run_places() {
+            if tracing && kept_as_root {
                 if let Some(extent) = self.cull_extent_reach(layout_id, &space, outset) {
                     self.scroll_patch_note_cull_reach(extent);
                 }
