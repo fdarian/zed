@@ -2838,8 +2838,9 @@ impl Div {
                             let child = &mut self.children[idx];
                             if window.scroll_patch_keeps_run_paints()
                                 && let Some(root) = child.downcast_mut::<crate::Retained>().and_then(|root| root.state_id())
+                                && let Some(box_node) = context_node
                             {
-                                window.scroll_patch_note_run_painted(root);
+                                window.scroll_patch_note_run_painted(root, box_node);
                             }
                             child.paint(window, cx);
                         }

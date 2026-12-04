@@ -20,6 +20,8 @@
 //! recording does not cover ([`ScrollMiss::Region`]) or under another clip ([`ScrollMiss::Clip`]), as a row of a list is: the scroller
 //! keeps the surroundings of every root while a builder is installed, and the build records the root again around where it is now.
 
+#[cfg(any(test, feature = "test-support"))]
+use std::cell::Cell;
 use std::cell::{OnceCell, RefCell};
 
 use super::*;
@@ -206,6 +208,12 @@ impl CullTrace {
 enum Place {
     Prepaint,
     Paint,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+thread_local! {
+    /// How many times the surroundings of the roots of a scroller were captured, in the prepaint and in the paint.
+    pub(crate) static RUN_CAPTURES: Cell<[u64; 2]> = const { Cell::new([0; 2]) };
 }
 
 /// Which child of a scroller is about to be prepainted, culled or not, see [`Window::scroll_patch_note_culled`] and
@@ -523,7 +531,10 @@ impl Window {
         };
         open.culled.push(Culled { reaches, run: None });
         let culled = open.culled.len() - 1;
-        let surroundings = if root && self.scroll_patch.builder.is_some() { self.run_surroundings(Place::Prepaint) } else { None };
+        let surroundings = match (root && self.scroll_patch.builder.is_some(), self.next_frame.dispatch_tree.active_node_id()) {
+            (true, Some(node)) => self.run_surroundings(Place::Prepaint, node),
+            _ => None,
+        };
         ChildMark(Some(ChildRoot { culled: Some(culled), runs, surroundings, reaches: None }))
     }
 
@@ -541,7 +552,10 @@ impl Window {
     /// looked at the child, and what it measured is what a scroll that puts the child clear of the clip is judged by.
     pub(crate) fn scroll_patch_note_kept(&mut self, root: bool, tested: bool) -> ChildMark {
         let runs = self.next_frame.scroll.runs.len();
-        let surroundings = if root { self.run_surroundings(Place::Prepaint) } else { None };
+        let surroundings = match (root, self.next_frame.dispatch_tree.active_node_id()) {
+            (true, Some(node)) => self.run_surroundings(Place::Prepaint, node),
+            _ => None,
+        };
         let reaches = (tested && root).then(|| self.next_frame.scroll.cull.take()).filter(|reaches| reaches.reaches.len() == Reaches::MEASURES);
         ChildMark(Some(ChildRoot { culled: None, runs, surroundings, reaches }))
     }
@@ -572,29 +586,37 @@ impl Window {
 
     /// The root `id` is about to be painted by the box that holds it, which the scroller that paints now keeps the surroundings
     /// of for the root to be built in.
-    pub(crate) fn scroll_patch_note_run_painted(&mut self, id: &GlobalElementId) {
+    pub(crate) fn scroll_patch_note_run_painted(&mut self, id: &GlobalElementId, box_node: DispatchNodeId) {
         let Some(scroller) = self.next_frame.scroll.painting else { return };
         let kept = self.next_frame.scroll.divs.iter().find(|div| div.id == scroller).is_some_and(|div| div.places.contains_key(id));
         if !kept {
             return;
         }
-        let Some(paint) = self.run_surroundings(Place::Paint) else { return };
+        let Some(paint) = self.run_surroundings(Place::Paint, box_node) else { return };
         if let Some(place) = self.next_frame.scroll.divs.iter_mut().find(|div| div.id == scroller).and_then(|div| div.places.get_mut(id)) {
             place.paint = Some(paint);
         }
     }
 
     /// The surroundings of the box whose children are being prepainted or painted, shared by the roots of that box that culling
-    /// leaves out. A box is told apart from the others of the frame by its node in the dispatch tree.
-    fn run_surroundings(&mut self, place: Place) -> Option<Rc<RowSurroundings>> {
-        let node = self.next_frame.dispatch_tree.active_node_id()?;
+    /// leaves out. A box is told apart from the others of the frame by its node in the dispatch tree, which the caller says: the
+    /// node that is open when the children begin and not the one that is open at the child, which is inside the child before it.
+    fn run_surroundings(&mut self, place: Place, box_node: DispatchNodeId) -> Option<Rc<RowSurroundings>> {
         if let Some((held, surroundings)) = &self.next_frame.scroll.run_places[place as usize]
-            && *held == node
+            && *held == box_node
         {
             return Some(surroundings.clone());
         }
-        let surroundings = self.capture_row_surroundings()?;
-        self.next_frame.scroll.run_places[place as usize] = Some((node, surroundings.clone()));
+        #[cfg(any(test, feature = "test-support"))]
+        RUN_CAPTURES.with(|captures| {
+            let mut now = captures.get();
+            now[place as usize] += 1;
+            captures.set(now);
+        });
+        // The node a root's own nodes hang off is the open one of the splice that builds it (`EntryPoint`), and not what was open when the
+        // surroundings were captured: there is none to keep.
+        let surroundings = self.capture_row_surroundings_under(None)?;
+        self.next_frame.scroll.run_places[place as usize] = Some((box_node, surroundings.clone()));
         Some(surroundings)
     }
 

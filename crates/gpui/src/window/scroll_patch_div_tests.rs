@@ -1714,6 +1714,25 @@ fn assert_the_recordings_are_where_the_frame_built_whole_has_them(translated: &[
 }
 
 #[gpui::test]
+fn the_surroundings_of_the_roots_of_a_box_are_captured_once_for_the_box_in_a_frame_built_whole(cx: &mut TestAppContext) {
+    use super::scroll_patch::RUN_CAPTURES;
+
+    // 100 roots in one box, held by a builder: the box fixes what they are prepainted and painted in, so a frame that builds them all
+    // captures it once for each phase and pass of the frame, not once for each root (a root that culling leaves out as well as the ones
+    // it keeps). The paint captured 200 times, once for each root of each pass, as the node that is open when a root begins to paint is
+    // inside the root before it.
+    let mut page = Page::standard();
+    page.spacer = false;
+    let fixture = Fixture::open_with_builder(cx, page);
+    fixture.page.key.set(2);
+    RUN_CAPTURES.with(|captures| captures.set([0; 2]));
+    fixture.with_window(cx, |window| window.refresh());
+    fixture.draw(cx);
+    let [prepaint, paint] = RUN_CAPTURES.with(Cell::get);
+    assert_eq!((prepaint, paint), (2, 2), "the roots of the box are {ROWS}, in 2 passes");
+}
+
+#[gpui::test]
 fn the_recordings_after_translates_that_build_sticky_roots_beside_roots_that_come_in_are_where_the_frame_built_whole_has_them(cx: &mut TestAppContext) {
     // A culled root of the flow comes into reach every other wheel, in the tick that builds the stuck sticky root with other operations
     // than it had, and two roots of the window come after the scroller. What every recording says of where it is, is what a patch after

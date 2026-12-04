@@ -83,6 +83,8 @@ mod rebuild;
 mod shift;
 
 pub(crate) use div::{DivFrame, DivScroll};
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) use div::RUN_CAPTURES;
 use div::move_with_the_content;
 pub use div::{ScrollTranslated, ScrollTranslation};
 
@@ -1413,13 +1415,18 @@ impl Window {
 
     /// Where the rows of a list that is being prepainted or painted are built, if that can be restored.
     pub(crate) fn capture_row_surroundings(&self) -> Option<Rc<RowSurroundings>> {
+        self.capture_row_surroundings_under(self.next_frame.dispatch_tree.active_node_id())
+    }
+
+    /// [`Self::capture_row_surroundings`] with `dispatch_parent` as the node the rows' nodes hang off.
+    pub(crate) fn capture_row_surroundings_under(&self, dispatch_parent: Option<DispatchNodeId>) -> Option<Rc<RowSurroundings>> {
         if !self.scroll_patch_records() {
             return None;
         }
         Some(Rc::new(RowSurroundings {
             surroundings: self.capture_surroundings()?,
             layout_scope: self.layout_scope,
-            dispatch_parent: Cell::new(self.next_frame.dispatch_tree.active_node_id()),
+            dispatch_parent: Cell::new(dispatch_parent),
         }))
     }
 
